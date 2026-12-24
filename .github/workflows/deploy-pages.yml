@@ -69,20 +69,11 @@ jobs:
 
       - name: 更新フィードと配布物の到達性を確認
         run: |
-          APPCAST=_site/download/appcast.xml
-          if [ ! -f "$APPCAST" ]; then
-            echo "::warning::download/appcast.xml がありません。アプリ内アップデートは動きません(証明書のある Mac で ./build.sh --dist)。"
-            exit 0
-          fi
-          # フィードが指す DMG が実在するか。非公開リポジトリや未アップロードだと 404 になり、
-          # 「更新は見えるのにダウンロードできない」状態でサイトが公開されてしまう。
-          URL=$(grep -o 'url="[^"]*"' "$APPCAST" | head -1 | cut -d'"' -f2)
-          echo "appcast の enclosure: $URL"
-          if curl -sfL -o /dev/null --max-time 30 -r 0-0 "$URL"; then
-            echo "配布物に到達できました"
-          else
-            echo "::warning::$URL に到達できません(未アップロード、または非公開リポジトリのため匿名ダウンロード不可)。サイトのダウンロードボタンとアプリ内アップデートが 404 になります。"
-          fi
+          set -euo pipefail
+          # 公開済みのアプリが使う更新先。壊れたフィードや未公開の DMG を案内しない。
+          URL=$(python3 -B Scripts/check_update_feed.py _site/download)
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --retry-all-errors --max-time 30 --range 0-0 --output /dev/null "$URL"
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

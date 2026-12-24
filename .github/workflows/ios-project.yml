@@ -55,6 +55,8 @@ jobs:
           fi
       - name: Fetch pinned build dependencies
         run: ./Scripts/fetch-vendor.sh
+      - name: Check the published appcast with the pinned Sparkle framework on loopback
+        run: python3 -B Scripts/check_update_feed.py --probe
       - name: Build macOS executable without signing
         run: swift build -c release
       - name: Build iOS simulator without signing

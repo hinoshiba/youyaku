@@ -41,6 +41,10 @@
 	<string>話した内容をテキストに変換するために音声認識を使用します。既定ではこの Mac 上で認識され、設定でオフにした場合のみ Apple のサーバー認識を使用します。/ Converts your speech to text. Recognition runs on this Mac by default; Apple's server-based recognition is used only if you turn the on-device setting off.</string>
 	<key>SUAllowsAutomaticUpdates</key>
 	<false/>
+	<key>SUAllowsPackageUpdates</key>
+	<false/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUFeedURL</key>

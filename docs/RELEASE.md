@@ -310,8 +310,12 @@ macOS 版は [Sparkle 2](https://sparkle-project.org/) を埋め込んでおり�
 （ダウンロード → 署名検証 → 入れ替え → 再起動）。
 
 - **フィード**: `Info.plist` の `SUFeedURL` = `https://youyaku.hinoshiba.com/download/appcast.xml`
-- **検証**: DMG の EdDSA 署名（`SUPublicEDKey` と対になる秘密鍵で `sign_update` が署名）に加えて、
-  Sparkle が新旧アプリの Developer ID 署名の一致も確認してから入れ替える。
+- **展開前の検証** — `SUVerifyUpdateBeforeExtraction=true`。配布する DMG は従来どおり
+  `sign_update` で署名する。Sparkle は展開前に配布物を検証し、入れ替え時にもアプリの署名を確認する。
+  インストーラーパッケージ形式の更新は `SUAllowsPackageUpdates=false` で無効にしている。
+  フィード自体への署名は必須にしていない。鍵切り替えの既定設定も維持する。
+  [Sparkle の設定](https://sparkle-project.org/documentation/customization/)に従い、鍵切り替え時の
+  代替経路には Developer ID 署名・公証・ステープル済みの DMG が必要になる。
 - **勝手に入れない**: `SUAllowsAutomaticUpdates=false`。ダウンロードとインストールは毎回利用者が選ぶ。
 - **通知の出しかた**: メニューバー常駐アプリなので、定期チェックで更新ダイアログを前面に出さず、
   ホーム画面とメニューにバナーを出すだけにしている（Sparkle の "gentle reminders"）。
@@ -319,6 +323,12 @@ macOS 版は [Sparkle 2](https://sparkle-project.org/) を埋め込んでおり�
 - **設定**: 「アップデートを自動確認」をオフにすると定期チェックの通信ごと止まる。
 
 鍵の作成・バックアップ・別 Mac への取り込みは「前提条件 → 4. Sparkle の署名鍵を作成」を参照。
+
+`./Scripts/fetch-vendor.sh` の後、`python3 -B Scripts/check_update_feed.py --probe` で
+`appcast.xml` と `version.txt` の整合性を確認できる。CI でも同じコマンドを実行する。
+ローカル限定のテスト用サーバーに対し、実際の Sparkle で旧版と同版の判定を確認する。
+この検査では DMG のダウンロード・署名の実測・インストールは行わない。
+Pages 公開時はフィードの整合性と DMG の到達性が必要で、失敗した場合は従来の公開内容を維持する。
 
 ## Vendor（llama.cpp / Sparkle）の更新手順
 
@@ -331,9 +341,13 @@ ZIP の SHA-256 を GitHub の配布情報と照合する。llama.cpp は安定�
 `nightly-tag.txt` が指定したビルドに限る。単独の nightly は追跡しない。
 候補の XCFramework に macOS（Apple Silicon / Intel）、llama.cpp ではさらに
 iOS 実機・シミュレータ向けの構成が揃わなければ、警告を残し、現在の版を維持する。
+ヘッダや実行ファイル、Sparkle の更新ツールとライセンスも確認する。
+キャッシュに不足があれば再取得し、一時ディレクトリで展開と検査を終えてから置き換える。
 
 更新はライブラリ別の PR として提案し、自動マージしない。Actions に PR 作成権限がない場合は、
-実行サマリーの比較リンクから作成する。ボットの PR で CI の承認が求められた場合は差分を確認して
+実行サマリーの比較リンクから作成する。権限修正後に同じ候補を再実行した場合は、
+既存ブランチが同一の更新だけを含むときに限り、上書きせず PR 作成を再試行する。
+ボットの PR で CI の承認が求められた場合は差分を確認して
 承認し、macOS と iOS のビルド・実機の動作・ライセンスを確認してからマージする。
 ローカルでは `python3 -B Scripts/update_vendor.py llama` または
 `python3 -B Scripts/update_vendor.py sparkle` で候補を確認できる。書き換えには `--write` を付ける。
