@@ -46,6 +46,8 @@ jobs:
       models: ${{ steps.set.outputs.models }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: set
         run: |
           models=$(python3 -c 'import json;print(json.dumps([m["name"] for m in json.load(open("Scripts/eval/models.json")) if m.get("ci")]))')
@@ -54,7 +56,7 @@ jobs:
 
   eval:
     needs: matrix
-    runs-on: macos-14   # Apple Silicon。GPU は無いので CPU 推論(YOUYAKU_GPU_LAYERS=0)
+    runs-on: macos-15   # Apple Silicon。GPU は無いので CPU 推論(YOUYAKU_GPU_LAYERS=0)
     # CPU 推論は遅い(実測 ja_subset 48 ケース: 0.6B ≈ 45 分、3〜4B ≈ 2.2〜3 時間)。
     # 最長の Qwen3-4B が約 3 時間強のため、余裕を見て 4 時間にする。
     timeout-minutes: 240
@@ -64,12 +66,14 @@ jobs:
         model: ${{ fromJSON(needs.matrix.outputs.models) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Vendor/ は gitignore なので CI では checkout に含まれず、毎回取得が必要。
       # fetch-vendor.sh はタグ + SHA-256 でピン留めしているため、スクリプトの
       # ハッシュをキーにすればバージョン更新時にキャッシュも自動で切り替わる。
       - name: 推論エンジンをキャッシュ(llama.xcframework)
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: Vendor
           key: vendor-${{ hashFiles('Scripts/fetch-vendor.sh') }}
@@ -78,10 +82,10 @@ jobs:
         run: ./Scripts/fetch-vendor.sh
 
       - name: モデルをキャッシュ
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.cache/youyaku-eval/models/${{ matrix.model }}
-          key: gguf-${{ matrix.model }}
+          key: gguf-${{ matrix.model }}-${{ hashFiles('Scripts/eval/models.json', 'Scripts/eval/fetch-models.sh') }}
 
       - name: モデルを用意(キャッシュ済みなら SKIP)
         run: ./Scripts/eval/fetch-models.sh --only "${{ matrix.model }}"
@@ -110,7 +114,7 @@ jobs:
       # Scripts/eval/ci-baseline/ に置き、commit すると次回から check で使われる。
       - name: ベースラインをアップロード(record 時のみ)
         if: ${{ inputs.mode == 'record' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-baseline-${{ matrix.model }}
           path: Scripts/eval/ci-baseline/${{ matrix.model }}.json

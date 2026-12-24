@@ -87,7 +87,7 @@ open dist/Youyaku.app
 
 Xcode 不要(Command Line Tools のみでビルド可能)。配布(署名・公証・DMG)の手順は [docs/RELEASE.md](docs/RELEASE.md) にまとめています。
 
-`build.sh` は最初に `Scripts/fetch-vendor.sh` を呼び、llama.cpp の公式ビルド済み xcframework(ggml-org, b9859, 約 242MB)と、アプリ内アップデート用の Sparkle(sparkle-project, 2.9.4, 約 11MB)を `Vendor/` にダウンロードします。どちらもリリースタグと SHA-256 でピン留めしています(`Vendor/` と `dist/` は `.gitignore` 済み)。クローン直後は `./Scripts/fetch-vendor.sh` 単体でも取得できます。
+`build.sh` は最初に `Scripts/fetch-vendor.sh` を呼び、llama.cpp の公式ビルド済み xcframework(ggml-org)と、アプリ内アップデート用の Sparkle(sparkle-project)を `Vendor/` にダウンロードします。どちらも[取得スクリプト](Scripts/fetch-vendor.sh)内のリリースタグと SHA-256 でピン留めしています(`Vendor/` と `dist/` は `.gitignore` 済み)。クローン直後は `./Scripts/fetch-vendor.sh` 単体でも取得できます。
 
 ## アーキテクチャ
 

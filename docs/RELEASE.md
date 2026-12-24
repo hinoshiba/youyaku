@@ -324,17 +324,29 @@ macOS 版は [Sparkle 2](https://sparkle-project.org/) を埋め込んでおり�
 
 `Scripts/fetch-vendor.sh` は取得する xcframework を **リリースタグ + SHA-256 でピン留め**している
 （GitHub のリリース資産は権限者が後から差し替え可能なため、タグ固定だけでは真正性を担保できない）。
-上げるときは、次の **3 点セット**を必ず揃えて更新する:
+Dependabot は GitHub Actions と SwiftPM の通常更新を毎日確認し、公開後14日間待つ。
+ローカルパスを使う XCFramework は別途、毎週火曜の `vendor-updates.yml` で確認する。
+安定版と配布ファイルの両方が14日以上経過した候補だけを使い、ダウンロードした
+ZIP の SHA-256 を GitHub の配布情報と照合する。llama.cpp は安定版の
+`nightly-tag.txt` が指定したビルドに限る。単独の nightly は追跡しない。
+
+更新はライブラリ別の PR として提案し、自動マージしない。Actions に PR 作成権限がない場合は、
+実行サマリーの比較リンクから作成する。ボットの PR で CI の承認が求められた場合は差分を確認して
+承認し、macOS と iOS のビルド・実機の動作・ライセンスを確認してからマージする。
+ローカルでは `python3 -B Scripts/update_vendor.py llama` または
+`python3 -B Scripts/update_vendor.py sparkle` で候補を確認できる。書き換えには `--write` を付ける。
+
+手動で上げるときも、次の **3 点セット**を必ず揃えて更新する。
 
 1. **URL（タグ）**: `LLAMA_VERSION` / `SPARKLE_VERSION` を新しいリリースタグに変更する。
 2. **SHA-256**: 新しい資産を手元にダウンロードして `shasum -a 256 <zip>` で実測し、
    `LLAMA_SHA256` / `SPARKLE_SHA256` を差し替える。
 3. **バージョンファイル**: 展開後に `Vendor/build-apple/.llama-version` / `Vendor/.sparkle-version` へ
-   自動で書き込まれる。スクリプトはこれが定数と一致するかで取得済みを判定するため、
-   タグを上げれば次回のビルドで自動的に再取得される（手動での削除は不要）。
+   タグと SHA-256 が自動で書き込まれる。どちらかが変わった場合や旧形式の場合は、
+   次回のビルドで自動的に再取得される（手動での削除は不要）。
 
 - llama.cpp: あわせて `Sources/Youyaku/LLM/LlamaEngine.swift` が使う API との整合を確認すること。
-- Sparkle: `Package.swift` のコメントの版数と、`THIRD_PARTY_LICENSES.txt` の帰属表記
+- Sparkle: `THIRD_PARTY_LICENSES.txt` の帰属表記
   （`Vendor/sparkle-LICENSE` と突き合わせる）も更新すること。**公開鍵（`SUPublicEDKey`）は変えない**。
 
 ---

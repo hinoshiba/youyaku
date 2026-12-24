@@ -5,12 +5,21 @@ import Foundation
 enum Sanitizer {
     /// ストリーミング中の表示用。<think> ブロックだけを隠す(閉じるまでは以降を出さない)
     static func visible(_ raw: String) -> String {
-        guard let open = raw.range(of: "<think>") else { return raw }
-        let head = String(raw[raw.startIndex..<open.lowerBound])
-        guard let close = raw.range(of: "</think>", range: open.upperBound..<raw.endIndex) else {
-            return head
+        guard var open = raw.range(of: "<think>") else { return raw }
+        var start = raw.startIndex
+        var output = ""
+        while true {
+            output.append(contentsOf: raw[start..<open.lowerBound])
+            guard let close = raw.range(of: "</think>", range: open.upperBound..<raw.endIndex) else {
+                return output
+            }
+            start = close.upperBound
+            guard let next = raw.range(of: "<think>", range: start..<raw.endIndex) else {
+                output.append(contentsOf: raw[start...])
+                return output
+            }
+            open = next
         }
-        return head + visible(String(raw[close.upperBound...]))
     }
 
     /// 生成完了後の仕上げ。取り切れなかった前置き・ラベル・囲みを落とす
@@ -28,9 +37,12 @@ enum Sanitizer {
     // MARK: - 個別処理
 
     // few-shot 形式を再生産して「入力: …/出力: …」と書くモデルがいる。最後の「出力:」以降を採る
+    private static let outputLabel = try? NSRegularExpression(
+        pattern: "(?m)^[ \t]*(?:\\*\\*)?(?:出力|Output)(?:\\*\\*)?[ \t]*[:：][ \t]*"
+    )
+
     private static func afterLastOutputLabel(_ s: String) -> String {
-        let pattern = "(?m)^[ \t]*(?:\\*\\*)?(?:出力|Output)(?:\\*\\*)?[ \t]*[:：][ \t]*"
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return s }
+        guard let re = outputLabel else { return s }
         let ns = s as NSString
         let matches = re.matches(in: s, range: NSRange(location: 0, length: ns.length))
         guard let last = matches.last else { return s }
@@ -42,8 +54,8 @@ enum Sanitizer {
         var out = s
         for _ in 0..<4 {
             let before = out
-            for p in leadingMetaPatterns {
-                out = replaceFirst(out, pattern: p, with: "")
+            for expression in leadingMetaPatterns {
+                out = removingFirstMatch(in: out, of: expression)
             }
             out = out.trimmingCharacters(in: .whitespacesAndNewlines)
             if out == before { break }
@@ -66,7 +78,7 @@ enum Sanitizer {
         "\\A[ \t]*[^\\n。]{0,80}?を(?:指示文|プロンプト)に(?:変換|書き換え)(?:します|しました|してください)[。.]?[ \t]*",
         "\\A[ \t]*[^\\n。]{0,80}?書き起こし[^\\n。]{0,40}?(?:変換|書き換え)(?:します|しました|ました)[。.]?[ \t]*",
         "\\A[ \t]*(?:書き換えた)?指示文だけを出力(?:します|してください)[。.]?[ \t]*",
-    ]
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
 
     private static func unwrapFence(_ s: String) -> String {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -87,10 +99,9 @@ enum Sanitizer {
         return s
     }
 
-    private static func replaceFirst(_ s: String, pattern: String, with repl: String) -> String {
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return s }
+    private static func removingFirstMatch(in s: String, of re: NSRegularExpression) -> String {
         let ns = s as NSString
         guard let m = re.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)) else { return s }
-        return ns.replacingCharacters(in: m.range, with: repl)
+        return ns.replacingCharacters(in: m.range, with: "")
     }
 }

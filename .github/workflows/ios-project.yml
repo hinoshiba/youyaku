@@ -8,17 +8,29 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   xcodegen-drift:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Validate local build scripts
         run: |
           for script in build.sh ios/build.sh Scripts/bump-version.sh Scripts/fetch-vendor.sh; do
             /bin/zsh -n "$script"
           done
+      - name: Test vendor update policy
+        run: python3 -B Scripts/test_update_vendor.py
+      - name: Test output cleanup without a model
+        run: |
+          swiftc Sources/Youyaku/LLM/Sanitizer.swift Scripts/TestSanitizer.swift -o "$RUNNER_TEMP/test-sanitizer"
+          "$RUNNER_TEMP/test-sanitizer"
       - name: Install pinned XcodeGen
         shell: bash
         run: |

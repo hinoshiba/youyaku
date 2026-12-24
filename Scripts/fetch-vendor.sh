@@ -31,7 +31,7 @@ trap 'rm -rf "$DL_DIR"' EXIT
 #   fetch_asset <URL> <期待するSHA-256> <出力パス>
 fetch_asset() {
     local url="$1" expected="$2" out="$3"
-    curl -fL --retry 3 -o "$out" "$url"
+    curl -fL --proto '=https' --proto-redir '=https' --retry 3 -o "$out" "$url"
 
     # SHA-256 照合(ダウンロード物がピン留めした資産と一致するか検証する)
     local actual
@@ -57,36 +57,32 @@ HEADER="${FRAMEWORK}/macos-arm64_x86_64/llama.framework/Headers/llama.h"
 VERSION_FILE="Vendor/build-apple/.llama-version"
 
 fetch_llama() {
-    if [ -f "$HEADER" ]; then
-        if [ ! -f "$VERSION_FILE" ]; then
-            # .llama-version 導入前に取得した Vendor への救済: 現行版とみなして記録する
-            printf '%s\n' "$LLAMA_VERSION" > "$VERSION_FILE"
-        fi
-        if [ "$(cat "$VERSION_FILE")" = "$LLAMA_VERSION" ]; then
-            echo "==> llama.xcframework は取得済み (${LLAMA_VERSION})"
-            return 0
-        fi
-        echo "==> llama.xcframework のバージョンが古い ($(cat "$VERSION_FILE") → ${LLAMA_VERSION})。再取得する"
+    local pin="${LLAMA_VERSION} ${LLAMA_SHA256}"
+    if [ -f "$HEADER" ] && [ -f "$VERSION_FILE" ] \
+        && [ "$(cat "$VERSION_FILE")" = "$pin" ]; then
+        echo "==> llama.xcframework は取得済み (${LLAMA_VERSION})"
+        return 0
     fi
 
     local asset="llama-${LLAMA_VERSION}-xcframework.zip"
     local url="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_VERSION}/${asset}"
 
-    echo "==> llama.xcframework (${LLAMA_VERSION}, 約 242MB) をダウンロード"
+    echo "==> llama.xcframework (${LLAMA_VERSION}) をダウンロード"
     mkdir -p Vendor
     fetch_asset "$url" "$LLAMA_SHA256" "$DL_DIR/$asset"
 
     echo "==> 展開"
-    rm -rf "$FRAMEWORK"
-    unzip -q -o "$DL_DIR/$asset" -d Vendor
-
-    if [ ! -f "$HEADER" ]; then
+    local extract="$DL_DIR/llama"
+    unzip -q -o "$DL_DIR/$asset" -d "$extract"
+    if [ ! -f "$extract/${HEADER#Vendor/}" ]; then
         echo "!! 展開後に想定した構造が見つかりません: $HEADER" >&2
         exit 1
     fi
 
-    # 取得済み判定に使うバージョンを記録(ヘッダ存在だけではタグ更新時に取りこぼすため)
-    printf '%s\n' "$LLAMA_VERSION" > "$VERSION_FILE"
+    mkdir -p Vendor/build-apple
+    rm -rf "$FRAMEWORK"
+    mv "$extract/build-apple/llama.xcframework" "$FRAMEWORK"
+    printf '%s\n' "$pin" > "$VERSION_FILE"
     echo "==> 完了: $FRAMEWORK"
 }
 
@@ -98,8 +94,10 @@ SPARKLE_BINARY="${SPARKLE_FRAMEWORK}/macos-arm64_x86_64/Sparkle.framework/Versio
 SPARKLE_VERSION_FILE="Vendor/.sparkle-version"
 
 fetch_sparkle() {
-    if [ -f "$SPARKLE_BINARY" ] && [ -f "$SPARKLE_VERSION_FILE" ] \
-        && [ "$(cat "$SPARKLE_VERSION_FILE")" = "$SPARKLE_VERSION" ]; then
+    local pin="${SPARKLE_VERSION} ${SPARKLE_SHA256}"
+    if [ -f "$SPARKLE_BINARY" ] && [ -x Vendor/sparkle-bin/sign_update ] \
+        && [ -f Vendor/sparkle-LICENSE ] && [ -f "$SPARKLE_VERSION_FILE" ] \
+        && [ "$(cat "$SPARKLE_VERSION_FILE")" = "$pin" ]; then
         echo "==> Sparkle.xcframework は取得済み (${SPARKLE_VERSION})"
         return 0
     fi
@@ -107,7 +105,7 @@ fetch_sparkle() {
     local asset="Sparkle-for-Swift-Package-Manager.zip"
     local url="https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/${asset}"
 
-    echo "==> Sparkle (${SPARKLE_VERSION}, 約 11MB) をダウンロード"
+    echo "==> Sparkle (${SPARKLE_VERSION}) をダウンロード"
     mkdir -p Vendor
     fetch_asset "$url" "$SPARKLE_SHA256" "$DL_DIR/$asset"
 
@@ -116,7 +114,7 @@ fetch_sparkle() {
     rm -rf "$extract"
     unzip -q -o "$DL_DIR/$asset" -d "$extract"
     if [ ! -f "$extract/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework/Versions/B/Sparkle" ] \
-        || [ ! -x "$extract/bin/sign_update" ]; then
+        || [ ! -x "$extract/bin/sign_update" ] || [ ! -f "$extract/LICENSE" ]; then
         echo "!! 展開後に想定した構造が見つかりません: $extract" >&2
         exit 1
     fi
@@ -127,7 +125,7 @@ fetch_sparkle() {
     # 帰属表示の原本。THIRD_PARTY_LICENSES.txt の記載を更新するときに突き合わせる
     mv "$extract/LICENSE" Vendor/sparkle-LICENSE
 
-    printf '%s\n' "$SPARKLE_VERSION" > "$SPARKLE_VERSION_FILE"
+    printf '%s\n' "$pin" > "$SPARKLE_VERSION_FILE"
     echo "==> 完了: $SPARKLE_FRAMEWORK"
 }
 
