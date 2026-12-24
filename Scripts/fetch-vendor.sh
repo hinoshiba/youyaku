@@ -21,8 +21,8 @@ LLAMA_SHA256="1fcf5b1ba2fd0890c5bbbc5932e1d1893f495e3de3a13331d05384f3c6e25620"
 
 # Sparkle(直販版の自動更新)。SPM 用の zip には Sparkle.xcframework と、
 # リリース時に使う署名/appcast 生成ツール(bin/)の両方が入っている。
-SPARKLE_VERSION="2.9.4"
-SPARKLE_SHA256="cb6fdbdc8884f15d62a616e79face92b08322410fd2d425edc6596ccbf4ba3b0"
+SPARKLE_VERSION="2.11.1"
+SPARKLE_SHA256="a2117a9371eae8058cee212525e16c0613b553ab068e66e70642e3b0a3ef9628"
 
 DL_DIR="$(mktemp -d -t youyaku-vendor)"
 trap 'rm -rf "$DL_DIR"' EXIT
