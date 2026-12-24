@@ -1,0 +1,75 @@
+name: Propose XCFramework updates
+
+on:
+  schedule:
+    - cron: '23 3 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vendor-updates
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: github.repository == 'hinoshiba/youyaku' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        library: [llama, sparkle]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify release age and digest, then propose a pin change
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIBRARY: ${{ matrix.library }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only inspect upstream metadata and hash downloads here. Never unpack
+          # or run vendor code with the proposal job's write permissions.
+          pending=$(gh pr list --state open --json headRefName \
+            --jq ".[].headRefName | select(startswith(\"deps/$LIBRARY-\"))")
+          if [[ -n "$pending" ]]; then
+            echo "Already awaiting review: $pending"
+            exit 0
+          fi
+          tag=$(python3 -B Scripts/update_vendor.py "$LIBRARY" --write)
+          [[ -n "$tag" ]] || exit 0
+          branch="deps/$LIBRARY-$tag"
+          prior=$(gh pr list --state all --head "$branch" --json number --jq 'length')
+          [[ "$prior" == 0 ]] || exit 0
+          title="Update $LIBRARY XCFramework to $tag"
+          echo "[Review the proposed pins]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch?expand=1)" >> "$GITHUB_STEP_SUMMARY"
+          # The push can succeed even if Actions cannot create a PR. Retry
+          # that PR only when the remote branch is still the exact proposal.
+          auth='credential.helper=!gh auth git-credential'
+          existing=$(git -c "$auth" ls-remote --heads origin "refs/heads/$branch" | cut -f1)
+          if [[ -n "$existing" ]]; then
+            proposed=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$existing" --jq '
+              select(.ahead_by == 1 and (.files | length) == 1 and
+                     .files[0].filename == "Scripts/fetch-vendor.sh" and
+                     .files[0].status == "modified") | .files[0].sha')
+            if [[ "$proposed" != "$(git hash-object Scripts/fetch-vendor.sh)" ]]; then
+              echo "::error::Existing update branch differs from the proposal. Review the comparison before retrying."
+              exit 1
+            fi
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -- Scripts/fetch-vendor.sh
+            git diff --cached --check
+            git commit -m "$title"
+            git -c "$auth" push origin "HEAD:refs/heads/$branch"
+          fi
+          gh pr create --base main --head "$branch" --title "$title" \
+            --body 'Verified the 14-day release and asset cooldown and downloaded SHA-256. Approve the build workflows and review compatibility, license notices, on-device behavior and update delivery before merging.'

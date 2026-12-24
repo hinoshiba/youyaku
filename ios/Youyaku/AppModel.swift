@@ -217,16 +217,15 @@ final class AppModel: ObservableObject {
         refineTask = Task { [weak self] in
             guard let self else { return }
             do {
-                var raw = ""
+                var output = Sanitizer.Stream()
                 for try await token in stream {
                     try Task.checkCancellation()
-                    raw += token
-                    self.refined = Sanitizer.visible(raw)
+                    if output.append(token) { self.refined = output.visible }
                 }
                 try Task.checkCancellation()
                 guard self.phase == .refining else { return }
                 // 前置きやラベルの除去は完了後に一度だけ(途中で消すと表示がちらつく)
-                self.refined = Sanitizer.clean(raw)
+                self.refined = output.cleaned
                 if self.refined.isEmpty {
                     self.refined = self.transcript
                     self.statusMessage = tr("整形結果が空だったため、認識結果をそのまま表示しています", "The refined result was empty, so the raw transcription is shown.")

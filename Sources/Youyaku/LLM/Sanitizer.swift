@@ -3,19 +3,72 @@ import Foundation
 // LLM 出力から本文以外の付随物を取り除く。
 // プロンプトで前置きを禁じても小型モデルは 1 割ほど混ぜてくるため、最後にここで落とす。
 enum Sanitizer {
-    /// ストリーミング中の表示用。<think> ブロックだけを隠す(閉じるまでは以降を出さない)
-    static func visible(_ raw: String) -> String {
-        guard let open = raw.range(of: "<think>") else { return raw }
-        let head = String(raw[raw.startIndex..<open.lowerBound])
-        guard let close = raw.range(of: "</think>", range: open.upperBound..<raw.endIndex) else {
-            return head
+    /// トークンの境界をまたぐ <think> を扱う。表示済みの本文は再走査しない。
+    struct Stream {
+        private var body = ""
+        private var hidden = false
+        private var tail = ""
+
+        private var marker: String { hidden ? "</think>" : "<think>" }
+        private var hasVisibleTail: Bool { !hidden && !tail.isEmpty && tail != marker }
+        var visible: String { hasVisibleTail ? body + tail : body }
+        var cleaned: String { Sanitizer.finish(visible) }
+
+        /// 非表示部分の更新だけなら false。画面の再描画も省ける。
+        @discardableResult
+        mutating func append(_ token: String) -> Bool {
+            guard !token.isEmpty else { return false }
+            var changed = hasVisibleTail
+            let input = tail + token
+            var start = input.startIndex
+            while let match = input.range(of: marker, range: start..<input.endIndex) {
+                if !hidden, start < match.lowerBound {
+                    body.append(contentsOf: input[start..<match.lowerBound])
+                    changed = true
+                }
+                if match.upperBound == input.endIndex {
+                    // 次の結合文字が末尾の「>」と一文字になる場合に備え、境界を再確認する。
+                    tail = marker
+                    return changed
+                }
+                hidden.toggle()
+                start = match.upperBound
+            }
+
+            // 未完成のタグは開き側だけ従来どおり表示。末尾の非 ASCII 文字も、
+            // 次のトークンと結合してタグの境界が変わる可能性があるので保留する。
+            let rest = input[start...]
+            let boundary: String.Index
+            if let bracket = rest.lastIndex(of: "<"), marker.hasPrefix(rest[bracket...]) {
+                boundary = bracket
+            } else if let last = rest.utf8.last, last >= 0x80 {
+                boundary = rest.index(before: rest.endIndex)
+            } else {
+                boundary = rest.endIndex
+            }
+            tail = String(rest[boundary...])
+            if !hidden {
+                body.append(contentsOf: rest[..<boundary])
+                changed = true
+            }
+            return changed
         }
-        return head + visible(String(raw[close.upperBound...]))
+    }
+
+    static func visible(_ raw: String) -> String {
+        guard raw.utf8.contains(UInt8(ascii: "<")) else { return raw }
+        var stream = Stream()
+        stream.append(raw)
+        return stream.visible
     }
 
     /// 生成完了後の仕上げ。取り切れなかった前置き・ラベル・囲みを落とす
     static func clean(_ raw: String) -> String {
-        var s = visible(raw)
+        finish(visible(raw))
+    }
+
+    private static func finish(_ text: String) -> String {
+        var s = text
         s = s.replacingOccurrences(of: "<transcript>", with: "")
         s = s.replacingOccurrences(of: "</transcript>", with: "")
         s = afterLastOutputLabel(s)
@@ -28,9 +81,12 @@ enum Sanitizer {
     // MARK: - 個別処理
 
     // few-shot 形式を再生産して「入力: …/出力: …」と書くモデルがいる。最後の「出力:」以降を採る
+    private static let outputLabel = try? NSRegularExpression(
+        pattern: "(?m)^[ \t]*(?:\\*\\*)?(?:出力|Output)(?:\\*\\*)?[ \t]*[:：][ \t]*"
+    )
+
     private static func afterLastOutputLabel(_ s: String) -> String {
-        let pattern = "(?m)^[ \t]*(?:\\*\\*)?(?:出力|Output)(?:\\*\\*)?[ \t]*[:：][ \t]*"
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return s }
+        guard let re = outputLabel else { return s }
         let ns = s as NSString
         let matches = re.matches(in: s, range: NSRange(location: 0, length: ns.length))
         guard let last = matches.last else { return s }
@@ -42,8 +98,8 @@ enum Sanitizer {
         var out = s
         for _ in 0..<4 {
             let before = out
-            for p in leadingMetaPatterns {
-                out = replaceFirst(out, pattern: p, with: "")
+            for expression in leadingMetaPatterns {
+                out = removingFirstMatch(in: out, of: expression)
             }
             out = out.trimmingCharacters(in: .whitespacesAndNewlines)
             if out == before { break }
@@ -66,7 +122,7 @@ enum Sanitizer {
         "\\A[ \t]*[^\\n。]{0,80}?を(?:指示文|プロンプト)に(?:変換|書き換え)(?:します|しました|してください)[。.]?[ \t]*",
         "\\A[ \t]*[^\\n。]{0,80}?書き起こし[^\\n。]{0,40}?(?:変換|書き換え)(?:します|しました|ました)[。.]?[ \t]*",
         "\\A[ \t]*(?:書き換えた)?指示文だけを出力(?:します|してください)[。.]?[ \t]*",
-    ]
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
 
     private static func unwrapFence(_ s: String) -> String {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -87,10 +143,9 @@ enum Sanitizer {
         return s
     }
 
-    private static func replaceFirst(_ s: String, pattern: String, with repl: String) -> String {
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return s }
+    private static func removingFirstMatch(in s: String, of re: NSRegularExpression) -> String {
         let ns = s as NSString
         guard let m = re.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)) else { return s }
-        return ns.replacingCharacters(in: m.range, with: repl)
+        return ns.replacingCharacters(in: m.range, with: "")
     }
 }
