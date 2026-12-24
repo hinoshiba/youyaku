@@ -329,6 +329,8 @@ Dependabot は GitHub Actions と SwiftPM の通常更新を毎日確認し、�
 安定版と配布ファイルの両方が14日以上経過した候補だけを使い、ダウンロードした
 ZIP の SHA-256 を GitHub の配布情報と照合する。llama.cpp は安定版の
 `nightly-tag.txt` が指定したビルドに限る。単独の nightly は追跡しない。
+候補の XCFramework に macOS（Apple Silicon / Intel）、llama.cpp ではさらに
+iOS 実機・シミュレータ向けの構成が揃わなければ、警告を残し、現在の版を維持する。
 
 更新はライブラリ別の PR として提案し、自動マージしない。Actions に PR 作成権限がない場合は、
 実行サマリーの比較リンクから作成する。ボットの PR で CI の承認が求められた場合は差分を確認して

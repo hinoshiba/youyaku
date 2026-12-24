@@ -16,6 +16,18 @@ def release(tag, name, published=OLD, updated=OLD):
 
 
 class VendorUpdates(unittest.TestCase):
+    def test_all_supported_slices_are_required(self):
+        mac = dict(SupportedPlatform="macos", SupportedArchitectures=["arm64", "x86_64"])
+        phone = dict(SupportedPlatform="ios", SupportedArchitectures=["arm64"])
+        simulator = dict(SupportedPlatform="ios", SupportedPlatformVariant="simulator",
+                         SupportedArchitectures=["arm64", "x86_64"])
+        self.assertTrue(vendor.supports_targets(vendor.SPARKLE, dict(AvailableLibraries=[mac])))
+        self.assertFalse(vendor.supports_targets(vendor.LLAMA, dict(AvailableLibraries=[mac, phone])))
+        metadata = dict(AvailableLibraries=[mac, phone, simulator])
+        self.assertTrue(vendor.supports_targets(vendor.LLAMA, metadata))
+        simulator["SupportedArchitectures"] = ["x86_64"]
+        self.assertFalse(vendor.supports_targets(vendor.LLAMA, metadata))
+
     def test_age_applies_to_both_release_and_asset(self):
         self.assertIsNone(vendor.eligible_asset(release("1", "file", RECENT), "file", NOW))
         self.assertIsNone(vendor.eligible_asset(release("1", "file", OLD, RECENT), "file", NOW))

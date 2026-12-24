@@ -4,9 +4,12 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import re
 import subprocess
+import sys
 import tempfile
+import zipfile
 
 LLAMA = "ggml-org/llama.cpp"
 SPARKLE = "sparkle-project/Sparkle"
@@ -32,6 +35,17 @@ def eligible_asset(release, name, now):
     return None
 
 
+def supports_targets(repo, metadata):
+    required = {("macos", None): {"arm64", "x86_64"}}
+    if repo == LLAMA:
+        required.update({("ios", None): {"arm64"}, ("ios", "simulator"): {"arm64", "x86_64"}})
+    for entry in metadata["AvailableLibraries"]:
+        key = (entry["SupportedPlatform"], entry.get("SupportedPlatformVariant"))
+        if key in required:
+            required[key].difference_update(entry["SupportedArchitectures"])
+    return not any(required.values())
+
+
 def verify_download(repo, tag, name, expected):
     # Construct the URL from approved project and asset names only.
     url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
@@ -47,6 +61,16 @@ def verify_download(repo, tag, name, expected):
         if name == "nightly-tag.txt":
             archive.seek(0)
             return archive.read(64).decode("ascii").strip()
+        # Read only the bundle metadata, without extracting or executing code.
+        bundle = "build-apple/llama.xcframework" if repo == LLAMA else "Sparkle.xcframework"
+        with zipfile.ZipFile(archive) as package:
+            info = package.getinfo(f"{bundle}/Info.plist")
+            if info.file_size > 1024 * 1024:
+                raise ValueError("Unexpected XCFramework metadata size")
+            if not supports_targets(repo, plistlib.loads(package.read(info))):
+                print(f"::warning::Skipping {tag}: required XCFramework slices missing", file=sys.stderr)
+                return False
+            return True
 
 
 def version(tag):
@@ -65,8 +89,7 @@ def candidate(library, current, now):
             name = "Sparkle-for-Swift-Package-Manager.zip"
             digest = eligible_asset(release, name, now)
             if digest:
-                verify_download(SPARKLE, tag, name, digest)
-                return tag, digest
+                return (tag, digest) if verify_download(SPARKLE, tag, name, digest) else None
     else:
         # Stable llama.cpp releases point to an exact bNNNN build via a
         # checksummed asset. Do not follow the standalone nightly stream.
@@ -89,8 +112,7 @@ def candidate(library, current, now):
             name = f"llama-{tag}-xcframework.zip"
             digest = eligible_asset(build, name, now)
             if digest:
-                verify_download(LLAMA, tag, name, digest)
-                return tag, digest
+                return (tag, digest) if verify_download(LLAMA, tag, name, digest) else None
     return None
 
 
