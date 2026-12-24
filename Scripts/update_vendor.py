@@ -35,15 +35,33 @@ def eligible_asset(release, name, now):
     return None
 
 
-def supports_targets(repo, metadata):
-    required = {("macos", None): {"arm64", "x86_64"}}
+def supports_targets(repo, metadata, files):
+    # build.sh embeds a universal framework from one specific directory.
+    # Separate thin libraries cannot satisfy that requirement.
+    required = {("macos", None): ("macos-arm64_x86_64", {"arm64", "x86_64"})}
     if repo == LLAMA:
-        required.update({("ios", None): {"arm64"}, ("ios", "simulator"): {"arm64", "x86_64"}})
+        required.update({
+            ("ios", None): ("ios-arm64", {"arm64"}),
+            ("ios", "simulator"): ("ios-arm64_x86_64-simulator", {"arm64", "x86_64"}),
+        })
     for entry in metadata["AvailableLibraries"]:
         key = (entry["SupportedPlatform"], entry.get("SupportedPlatformVariant"))
-        if key in required:
-            required[key].difference_update(entry["SupportedArchitectures"])
-    return not any(required.values())
+        if key not in required:
+            continue
+        identifier, archs = required[key]
+        if entry.get("LibraryIdentifier") != identifier or not archs.issubset(entry["SupportedArchitectures"]):
+            continue
+        if repo == LLAMA:
+            binary = f"build-apple/llama.xcframework/{identifier}/{entry.get('BinaryPath', '')}"
+            if binary not in files or f"{binary.rpartition('/')[0]}/Headers/llama.h" not in files:
+                continue
+        else:
+            base = f"Sparkle.xcframework/{identifier}/Sparkle.framework/Versions/B"
+            if not {f"{base}/Sparkle", f"{base}/Autoupdate", f"{base}/Updater.app/Contents/MacOS/Updater",
+                    "bin/sign_update", "LICENSE"}.issubset(files):
+                continue
+        del required[key]
+    return not required
 
 
 def verify_download(repo, tag, name, expected):
@@ -67,8 +85,9 @@ def verify_download(repo, tag, name, expected):
             info = package.getinfo(f"{bundle}/Info.plist")
             if info.file_size > 1024 * 1024:
                 raise ValueError("Unexpected XCFramework metadata size")
-            if not supports_targets(repo, plistlib.loads(package.read(info))):
-                print(f"::warning::Skipping {tag}: required XCFramework slices missing", file=sys.stderr)
+            files = {entry.filename for entry in package.infolist() if entry.file_size > 0}
+            if not supports_targets(repo, plistlib.loads(package.read(info)), files):
+                print(f"::warning::Skipping {tag}: required XCFramework slices or files missing", file=sys.stderr)
                 return False
             return True
 

@@ -49,12 +49,27 @@ jobs:
           prior=$(gh pr list --state all --head "$branch" --json number --jq 'length')
           [[ "$prior" == 0 ]] || exit 0
           title="Update $LIBRARY XCFramework to $tag"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -- Scripts/fetch-vendor.sh
-          git diff --cached --check
-          git commit -m "$title"
-          git -c 'credential.helper=!gh auth git-credential' push origin "HEAD:refs/heads/$branch"
           echo "[Review the proposed pins]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch?expand=1)" >> "$GITHUB_STEP_SUMMARY"
+          # The push can succeed even if Actions cannot create a PR. Retry
+          # that PR only when the remote branch is still the exact proposal.
+          auth='credential.helper=!gh auth git-credential'
+          existing=$(git -c "$auth" ls-remote --heads origin "refs/heads/$branch" | cut -f1)
+          if [[ -n "$existing" ]]; then
+            proposed=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$existing" --jq '
+              select(.ahead_by == 1 and (.files | length) == 1 and
+                     .files[0].filename == "Scripts/fetch-vendor.sh" and
+                     .files[0].status == "modified") | .files[0].sha')
+            if [[ "$proposed" != "$(git hash-object Scripts/fetch-vendor.sh)" ]]; then
+              echo "::error::Existing update branch differs from the proposal. Review the comparison before retrying."
+              exit 1
+            fi
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -- Scripts/fetch-vendor.sh
+            git diff --cached --check
+            git commit -m "$title"
+            git -c "$auth" push origin "HEAD:refs/heads/$branch"
+          fi
           gh pr create --base main --head "$branch" --title "$title" \
             --body 'Verified the 14-day release and asset cooldown and downloaded SHA-256. Approve the build workflows and review compatibility, license notices, on-device behavior and update delivery before merging.'

@@ -1,6 +1,6 @@
 #!/bin/zsh
 # ビルドに必要な公式ビルド済みバイナリ(llama.cpp / Sparkle)を取得する。
-# `--ios` を指定した場合は iOS ビルドに不要な Sparkle を取得しない。
+# `--ios` と評価用の `--llama-only` では Sparkle を取得しない。
 # 再取得可能なバイナリのため git にはコミットせず、このスクリプトで取り寄せる。
 #
 # いずれも「リリースタグ + SHA-256」でピン留めする。GitHub のリリース資産は権限者が後から
@@ -10,8 +10,8 @@ set -e
 cd "$(dirname "$0")/.."
 
 MODE="${1:-all}"
-if [ "$MODE" != "all" ] && [ "$MODE" != "--ios" ]; then
-    echo "使い方: $0 [--ios]" >&2
+if [ "$MODE" != "all" ] && [ "$MODE" != "--ios" ] && [ "$MODE" != "--llama-only" ]; then
+    echo "使い方: $0 [--ios | --llama-only]" >&2
     exit 2
 fi
 
@@ -27,7 +27,7 @@ SPARKLE_SHA256="a2117a9371eae8058cee212525e16c0613b553ab068e66e70642e3b0a3ef9628
 DL_DIR="$(mktemp -d -t youyaku-vendor)"
 trap 'rm -rf "$DL_DIR"' EXIT
 
-# 資産をダウンロードして SHA-256 を照合し、zip として妥当かまで確認する。
+# 資産をダウンロードして SHA-256 を照合する。ZIP の整合性は一時ディレクトリへの展開時に検査。
 #   fetch_asset <URL> <期待するSHA-256> <出力パス>
 fetch_asset() {
     local url="$1" expected="$2" out="$3"
@@ -43,22 +43,24 @@ fetch_asset() {
         echo "   実測値: $actual" >&2
         exit 1
     fi
-
-    # zip として妥当か簡易チェック(HTML エラーページ等を弾く)
-    if ! unzip -t "$out" >/dev/null 2>&1; then
-        echo "!! ダウンロードしたファイルが壊れています。URL を確認してください: $url" >&2
-        exit 1
-    fi
 }
 
 # ---- llama.cpp ----
 FRAMEWORK="Vendor/build-apple/llama.xcframework"
-HEADER="${FRAMEWORK}/macos-arm64_x86_64/llama.framework/Headers/llama.h"
 VERSION_FILE="Vendor/build-apple/.llama-version"
+
+# 同じピンでもキャッシュの一部だけ欠落していれば再取得する。
+valid_llama() {
+    local xc="$1" slice
+    [[ -s "$xc/Info.plist" ]] || return 1
+    for slice in macos-arm64_x86_64 ios-arm64 ios-arm64_x86_64-simulator; do
+        [[ -s "$xc/$slice/llama.framework/Headers/llama.h" && -s "$xc/$slice/llama.framework/llama" ]] || return 1
+    done
+}
 
 fetch_llama() {
     local pin="${LLAMA_VERSION} ${LLAMA_SHA256}"
-    if [ -f "$HEADER" ] && [ -f "$VERSION_FILE" ] \
+    if valid_llama "$FRAMEWORK" && [ -f "$VERSION_FILE" ] \
         && [ "$(cat "$VERSION_FILE")" = "$pin" ]; then
         echo "==> llama.xcframework は取得済み (${LLAMA_VERSION})"
         return 0
@@ -74,8 +76,8 @@ fetch_llama() {
     echo "==> 展開"
     local extract="$DL_DIR/llama"
     unzip -q -o "$DL_DIR/$asset" -d "$extract"
-    if [ ! -f "$extract/${HEADER#Vendor/}" ]; then
-        echo "!! 展開後に想定した構造が見つかりません: $HEADER" >&2
+    if ! valid_llama "$extract/build-apple/llama.xcframework"; then
+        echo "!! 展開後に必要な構成が揃っていません: $FRAMEWORK" >&2
         exit 1
     fi
 
@@ -90,13 +92,18 @@ fetch_llama() {
 #   Vendor/Sparkle.xcframework … アプリに埋め込むフレームワーク(Package.swift の binaryTarget)
 #   Vendor/sparkle-bin/        … generate_keys / sign_update(鍵生成と appcast の EdDSA 署名に使う)
 SPARKLE_FRAMEWORK="Vendor/Sparkle.xcframework"
-SPARKLE_BINARY="${SPARKLE_FRAMEWORK}/macos-arm64_x86_64/Sparkle.framework/Versions/B/Sparkle"
 SPARKLE_VERSION_FILE="Vendor/.sparkle-version"
+
+valid_sparkle() {
+    local xc="$1" version="$1/macos-arm64_x86_64/Sparkle.framework/Versions/B"
+    [[ -s "$xc/Info.plist" && -s "$version/Sparkle" && -x "$version/Autoupdate" &&
+       -x "$version/Updater.app/Contents/MacOS/Updater" && -x "$2/sign_update" && -s "$3" ]]
+}
 
 fetch_sparkle() {
     local pin="${SPARKLE_VERSION} ${SPARKLE_SHA256}"
-    if [ -f "$SPARKLE_BINARY" ] && [ -x Vendor/sparkle-bin/sign_update ] \
-        && [ -f Vendor/sparkle-LICENSE ] && [ -f "$SPARKLE_VERSION_FILE" ] \
+    if valid_sparkle "$SPARKLE_FRAMEWORK" Vendor/sparkle-bin Vendor/sparkle-LICENSE \
+        && [ -f "$SPARKLE_VERSION_FILE" ] \
         && [ "$(cat "$SPARKLE_VERSION_FILE")" = "$pin" ]; then
         echo "==> Sparkle.xcframework は取得済み (${SPARKLE_VERSION})"
         return 0
@@ -113,8 +120,7 @@ fetch_sparkle() {
     local extract="$DL_DIR/sparkle"
     rm -rf "$extract"
     unzip -q -o "$DL_DIR/$asset" -d "$extract"
-    if [ ! -f "$extract/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework/Versions/B/Sparkle" ] \
-        || [ ! -x "$extract/bin/sign_update" ] || [ ! -f "$extract/LICENSE" ]; then
+    if ! valid_sparkle "$extract/Sparkle.xcframework" "$extract/bin" "$extract/LICENSE"; then
         echo "!! 展開後に想定した構造が見つかりません: $extract" >&2
         exit 1
     fi
@@ -130,6 +136,6 @@ fetch_sparkle() {
 }
 
 fetch_llama
-if [ "$MODE" != "--ios" ]; then
+if [ "$MODE" = "all" ]; then
     fetch_sparkle
 fi

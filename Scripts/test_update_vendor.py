@@ -16,22 +16,57 @@ def release(tag, name, published=OLD, updated=OLD):
 
 
 class VendorUpdates(unittest.TestCase):
-    def test_all_supported_slices_are_required(self):
-        mac = dict(SupportedPlatform="macos", SupportedArchitectures=["arm64", "x86_64"])
-        phone = dict(SupportedPlatform="ios", SupportedArchitectures=["arm64"])
+    def test_llama_requires_complete_universal_and_ios_slices(self):
+        mac = dict(SupportedPlatform="macos", SupportedArchitectures=["arm64", "x86_64"],
+                   LibraryIdentifier="macos-arm64_x86_64", BinaryPath="llama.framework/Versions/A/llama")
+        phone = dict(SupportedPlatform="ios", SupportedArchitectures=["arm64"],
+                     LibraryIdentifier="ios-arm64", BinaryPath="llama.framework/llama")
         simulator = dict(SupportedPlatform="ios", SupportedPlatformVariant="simulator",
-                         SupportedArchitectures=["arm64", "x86_64"])
-        self.assertTrue(vendor.supports_targets(vendor.SPARKLE, dict(AvailableLibraries=[mac])))
-        self.assertFalse(vendor.supports_targets(vendor.LLAMA, dict(AvailableLibraries=[mac, phone])))
+                         SupportedArchitectures=["arm64", "x86_64"],
+                         LibraryIdentifier="ios-arm64_x86_64-simulator", BinaryPath="llama.framework/llama")
         metadata = dict(AvailableLibraries=[mac, phone, simulator])
-        self.assertTrue(vendor.supports_targets(vendor.LLAMA, metadata))
+        files = set()
+        for entry in metadata["AvailableLibraries"]:
+            binary = f"build-apple/llama.xcframework/{entry['LibraryIdentifier']}/{entry['BinaryPath']}"
+            files.update([binary, f"{binary.rpartition('/')[0]}/Headers/llama.h"])
+        self.assertTrue(vendor.supports_targets(vendor.LLAMA, metadata, files))
+        for filename in files:
+            self.assertFalse(vendor.supports_targets(vendor.LLAMA, metadata, files - {filename}))
+        self.assertFalse(vendor.supports_targets(vendor.LLAMA, dict(AvailableLibraries=[mac, phone]), files))
+        thin = [dict(mac, SupportedArchitectures=[arch]) for arch in ("arm64", "x86_64")]
+        self.assertFalse(vendor.supports_targets(vendor.LLAMA, dict(AvailableLibraries=thin + [phone, simulator]), files))
         simulator["SupportedArchitectures"] = ["x86_64"]
-        self.assertFalse(vendor.supports_targets(vendor.LLAMA, metadata))
+        self.assertFalse(vendor.supports_targets(vendor.LLAMA, metadata, files))
+
+    def test_sparkle_requires_updater_tools_and_license(self):
+        mac = dict(SupportedPlatform="macos", SupportedArchitectures=["arm64", "x86_64"],
+                   LibraryIdentifier="macos-arm64_x86_64")
+        metadata = dict(AvailableLibraries=[mac])
+        root = "Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework/Versions/B"
+        files = {f"{root}/Sparkle", f"{root}/Autoupdate", f"{root}/Updater.app/Contents/MacOS/Updater",
+                 "bin/sign_update", "LICENSE"}
+        self.assertTrue(vendor.supports_targets(vendor.SPARKLE, metadata, files))
+        for filename in files:
+            self.assertFalse(vendor.supports_targets(vendor.SPARKLE, metadata, files - {filename}))
+
+    @patch("update_vendor.subprocess.run")
+    def test_digest_checked_before_reading_a_stable_build_pointer(self, download):
+        def write_pointer(command, stdout, check):
+            stdout.write(b"b10000\n")
+        download.side_effect = write_pointer
+        with self.assertRaisesRegex(ValueError, "Digest mismatch"):
+            vendor.verify_download(vendor.LLAMA, "v1.0.0", "nightly-tag.txt", "a" * 64)
 
     def test_age_applies_to_both_release_and_asset(self):
         self.assertIsNone(vendor.eligible_asset(release("1", "file", RECENT), "file", NOW))
         self.assertIsNone(vendor.eligible_asset(release("1", "file", OLD, RECENT), "file", NOW))
         self.assertEqual(vendor.eligible_asset(release("1", "file"), "file", NOW), "a" * 64)
+        pending = release("1", "file")
+        pending["assets"][0]["state"] = "processing"
+        self.assertIsNone(vendor.eligible_asset(pending, "file", NOW))
+        draft = release("1", "file")
+        draft["draft"] = True
+        self.assertIsNone(vendor.eligible_asset(draft, "file", NOW))
         invalid = release("1", "file")
         invalid["assets"][0]["digest"] = None
         self.assertIsNone(vendor.eligible_asset(invalid, "file", NOW))
@@ -40,8 +75,10 @@ class VendorUpdates(unittest.TestCase):
     @patch("update_vendor.api")
     def test_sparkle_skips_recent_preview_and_downgrade(self, api, download):
         name = "Sparkle-for-Swift-Package-Manager.zip"
+        download.return_value = True
         api.return_value = [release("2.9.9", name), release("2.10.0", name),
-                            release("2.11.0", name, RECENT), release("3.0.0-beta", name)]
+                            release("2.11.0", name, RECENT), release("3.0.0-beta", name),
+                            dict(release("3.0.0", name), prerelease=True)]
         source = 'SPARKLE_VERSION="2.9.8"\nSPARKLE_SHA256="' + "b" * 64 + '"\n'
         updated, tag = vendor.propose(source, "sparkle", NOW)
         self.assertEqual(tag, "2.10.0")
