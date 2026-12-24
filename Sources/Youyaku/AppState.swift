@@ -307,17 +307,16 @@ final class AppState: ObservableObject {
             guard let self else { return }
             do {
                 // 思考モデル(qwen3 等)の <think> ブロックはストリーミング中も隠す
-                var raw = ""
+                var output = Sanitizer.Stream()
                 for try await token in stream {
                     try Task.checkCancellation()
-                    raw += token
-                    self.refined = Sanitizer.visible(raw)
+                    if output.append(token) { self.refined = output.visible }
                 }
                 // キャンセル済み・セッション終了済みなら結果を適用しない(誤貼り付け防止)
                 try Task.checkCancellation()
                 guard self.phase == .refining else { return }
                 // 前置きやラベルの除去は完了後に一度だけ(途中で消すと表示がちらつく)
-                self.refined = Sanitizer.clean(raw)
+                self.refined = output.cleaned
                 if self.refined.isEmpty {
                     self.refined = self.transcript
                     self.statusMessage = tr("整形結果が空だったため、認識結果をそのまま表示しています", "The refined result was empty, so the raw transcription is shown.")

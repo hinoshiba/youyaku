@@ -3,28 +3,72 @@ import Foundation
 // LLM 出力から本文以外の付随物を取り除く。
 // プロンプトで前置きを禁じても小型モデルは 1 割ほど混ぜてくるため、最後にここで落とす。
 enum Sanitizer {
-    /// ストリーミング中の表示用。<think> ブロックだけを隠す(閉じるまでは以降を出さない)
-    static func visible(_ raw: String) -> String {
-        guard var open = raw.range(of: "<think>") else { return raw }
-        var start = raw.startIndex
-        var output = ""
-        while true {
-            output.append(contentsOf: raw[start..<open.lowerBound])
-            guard let close = raw.range(of: "</think>", range: open.upperBound..<raw.endIndex) else {
-                return output
+    /// トークンの境界をまたぐ <think> を扱う。表示済みの本文は再走査しない。
+    struct Stream {
+        private var body = ""
+        private var hidden = false
+        private var tail = ""
+
+        private var marker: String { hidden ? "</think>" : "<think>" }
+        private var hasVisibleTail: Bool { !hidden && !tail.isEmpty && tail != marker }
+        var visible: String { hasVisibleTail ? body + tail : body }
+        var cleaned: String { Sanitizer.finish(visible) }
+
+        /// 非表示部分の更新だけなら false。画面の再描画も省ける。
+        @discardableResult
+        mutating func append(_ token: String) -> Bool {
+            guard !token.isEmpty else { return false }
+            var changed = hasVisibleTail
+            let input = tail + token
+            var start = input.startIndex
+            while let match = input.range(of: marker, range: start..<input.endIndex) {
+                if !hidden, start < match.lowerBound {
+                    body.append(contentsOf: input[start..<match.lowerBound])
+                    changed = true
+                }
+                if match.upperBound == input.endIndex {
+                    // 次の結合文字が末尾の「>」と一文字になる場合に備え、境界を再確認する。
+                    tail = marker
+                    return changed
+                }
+                hidden.toggle()
+                start = match.upperBound
             }
-            start = close.upperBound
-            guard let next = raw.range(of: "<think>", range: start..<raw.endIndex) else {
-                output.append(contentsOf: raw[start...])
-                return output
+
+            // 未完成のタグは開き側だけ従来どおり表示。末尾の非 ASCII 文字も、
+            // 次のトークンと結合してタグの境界が変わる可能性があるので保留する。
+            let rest = input[start...]
+            let boundary: String.Index
+            if let bracket = rest.lastIndex(of: "<"), marker.hasPrefix(rest[bracket...]) {
+                boundary = bracket
+            } else if let last = rest.utf8.last, last >= 0x80 {
+                boundary = rest.index(before: rest.endIndex)
+            } else {
+                boundary = rest.endIndex
             }
-            open = next
+            tail = String(rest[boundary...])
+            if !hidden {
+                body.append(contentsOf: rest[..<boundary])
+                changed = true
+            }
+            return changed
         }
+    }
+
+    static func visible(_ raw: String) -> String {
+        guard raw.utf8.contains(UInt8(ascii: "<")) else { return raw }
+        var stream = Stream()
+        stream.append(raw)
+        return stream.visible
     }
 
     /// 生成完了後の仕上げ。取り切れなかった前置き・ラベル・囲みを落とす
     static func clean(_ raw: String) -> String {
-        var s = visible(raw)
+        finish(visible(raw))
+    }
+
+    private static func finish(_ text: String) -> String {
+        var s = text
         s = s.replacingOccurrences(of: "<transcript>", with: "")
         s = s.replacingOccurrences(of: "</transcript>", with: "")
         s = afterLastOutputLabel(s)
