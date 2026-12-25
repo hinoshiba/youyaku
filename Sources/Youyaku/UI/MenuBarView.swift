@@ -199,7 +199,7 @@ struct MenuBarView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button {
-                        _ = Paster.deliver(text, paste: false, keepInClipboard: true)
+                        Paster.delivery.copy(text)
                     } label: {
                         Image(systemName: "doc.on.doc")
                             .font(.system(size: 10))

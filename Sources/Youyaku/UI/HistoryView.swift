@@ -200,7 +200,7 @@ struct HistoryView: View {
                     // 選択モード中は行ごとの操作ボタンを隠す(タップは選択トグルに専念)
                     if !selectionMode {
                         Button {
-                            _ = Paster.deliver(mainText, paste: false, keepInClipboard: true)
+                            guard Paster.delivery.copy(mainText) else { return }
                             copiedID = entry.id
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                                 if copiedID == entry.id { copiedID = nil }
@@ -239,7 +239,7 @@ struct HistoryView: View {
                                 .foregroundStyle(.tertiary)
                             if !selectionMode {
                                 Button {
-                                    _ = Paster.deliver(entry.raw, paste: false, keepInClipboard: true)
+                                    Paster.delivery.copy(entry.raw)
                                 } label: {
                                     Image(systemName: "doc.on.doc")
                                         .font(.system(size: 9))

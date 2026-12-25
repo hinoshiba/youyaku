@@ -54,6 +54,13 @@ final class HUDController {
         }
     }
 
+    // 通常のフェード完了 (150 ms) は送信待ち (80 ms) より遅い。
+    // キー入力可能な HUD が貼り付けを受け取らないよう先に閉じる。
+    func hideForPaste() {
+        hideGeneration &+= 1
+        panel?.orderOut(nil)
+    }
+
     func hide() {
         guard let panel, panel.isVisible else { return }
         hideGeneration &+= 1
