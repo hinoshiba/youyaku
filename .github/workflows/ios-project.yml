@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Test the evaluation cache with generated fixtures
+        run: python3 -B Scripts/eval/test_fetch_models.py
       - name: Check both SwiftPM graphs without Apple binaries
         shell: bash
         run: |
