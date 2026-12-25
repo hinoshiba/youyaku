@@ -335,6 +335,11 @@ Pages 公開時はフィードの整合性と DMG の到達性が必要で、失
 `Scripts/fetch-vendor.sh` は取得する xcframework を **リリースタグ + SHA-256 でピン留め**している
 （GitHub のリリース資産は権限者が後から差し替え可能なため、タグ固定だけでは真正性を担保できない）。
 Dependabot は GitHub Actions と SwiftPM の通常更新を毎日確認し、公開後14日間待つ。
+Linux 上の Dependabot はローカルの Apple 向けバイナリを取得できないため、
+アプリと評価ツールの両方で、ローカルのバイナリターゲットだけを macOS ホストで定義する。
+パッケージ依存を追加するときは OS による条件分岐の外で宣言する。
+CI では Linux 上の両ディレクトリで `swift package show-dependencies --format json` を実行する。
+
 ローカルパスを使う XCFramework は別途、毎週火曜の `vendor-updates.yml` で確認する。
 安定版と配布ファイルの両方が14日以上経過した候補だけを使い、ダウンロードした
 ZIP の SHA-256 を GitHub の配布情報と照合する。llama.cpp は安定版の
