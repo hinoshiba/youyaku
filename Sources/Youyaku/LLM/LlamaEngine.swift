@@ -271,15 +271,17 @@ final class LlamaEngine: @unchecked Sendable {
             }
             if len > 0 {
                 pieceBuf.withUnsafeBytes { pendingBytes.append(contentsOf: $0.prefix(Int(len))) }
-                // マルチバイト文字がトークン境界で分割されるため、完全な UTF-8 部分だけ出す
-                let valid = Self.validUTF8PrefixLength(pendingBytes)
-                if valid > 0 {
-                    emit(String(decoding: pendingBytes[0..<valid], as: UTF8.self))
-                    pendingBytes.removeFirst(valid)
+                let end = Self.completePrefixLength(pendingBytes)
+                if end > 0 {
+                    emit(String(decoding: pendingBytes[..<end], as: UTF8.self))
+                    pendingBytes.removeFirst(end)
                 }
             }
 
             guard !isCancelled() else { throw CancellationError() }
+            generated += 1
+            // デコード結果は次のサンプリング専用。最後のトークンでは不要。
+            guard generated < tokenBudget else { break }
             let decodeOK = current.withUnsafeMutableBufferPointer { buf -> Bool in
                 buf[0] = token
                 let batch = llama_batch_get_one(buf.baseAddress, 1)
@@ -288,7 +290,6 @@ final class LlamaEngine: @unchecked Sendable {
             guard decodeOK else {
                 throw YouyakuError(tr("生成中にデコードエラーが発生しました", "A decoding error occurred during generation"))
             }
-            generated += 1
         }
 
         if !pendingBytes.isEmpty {
@@ -366,21 +367,21 @@ final class LlamaEngine: @unchecked Sendable {
         }
     }
 
-    private static func validUTF8PrefixLength(_ bytes: [UInt8]) -> Int {
-        var i = 0
-        var lastValid = 0
-        while i < bytes.count {
-            let b = bytes[i]
-            let len: Int
-            if b & 0x80 == 0 { len = 1 }
-            else if b & 0xE0 == 0xC0 { len = 2 }
-            else if b & 0xF0 == 0xE0 { len = 3 }
-            else if b & 0xF8 == 0xF0 { len = 4 }
-            else { len = 1 } // 不正な先頭バイトは読み捨てて詰まりを防ぐ
-            if i + len > bytes.count { break }
-            i += len
-            lastValid = i
+    // トークンの末尾で分割されうるのは最大3バイト。次の先頭バイトに
+    // 達したら、その手前の不正な並びは String(decoding:as:) に任せる。
+    private static func completePrefixLength(_ bytes: [UInt8]) -> Int {
+        if let last = bytes.last, last < 0x80 { return bytes.count }
+        for index in bytes.indices.suffix(3).reversed() {
+            let length: Int
+            switch bytes[index] {
+            case 0x80...0xBF: continue
+            case 0xC2...0xDF: length = 2
+            case 0xE0...0xEF: length = 3
+            case 0xF0...0xF4: length = 4
+            default: return bytes.count
+            }
+            return bytes.count - index < length ? index : bytes.count
         }
-        return lastValid
+        return bytes.count
     }
 }

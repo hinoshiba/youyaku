@@ -30,7 +30,7 @@ def align(data):
     return data + bytes(-len(data) % 32)
 
 
-def write_model(path, piece, split=False, template=None):
+def write_model(path, piece, split=None, template=None):
     """One layer with zero attention and feed-forward weights. No trained data."""
     width = 32
     vocab = ["<unk>", "<s>", "</s>"] + [f"<0x{v:02X}>" for v in range(256)] + ["▁", piece]
@@ -58,9 +58,10 @@ def write_model(path, piece, split=False, template=None):
     if template is not None:
         metadata["tokenizer.chat_template"] = (8, string(template))
 
-    # Greedy sampling repeats either the last vocabulary entry or the three
-    # byte tokens encoding 青. Each embedding selects the next output column.
-    cycle = [3 + b for b in "青".encode()] if split else [count - 1]
+    # Greedy sampling repeats a piece or a sequence of distinct byte tokens.
+    # Each embedding selects the next output column.
+    cycle = [3 + b for b in split] if split else [count - 1]
+    assert len(cycle) == len(set(cycle)) <= width
     embeddings = [0.0] * (width * count)
     output = [0.0] * (width * count)
     for token in range(count):
@@ -99,7 +100,9 @@ def main():
         write_model(work / "replacement.gguf", "b")
         write_model(work / "chatml.gguf", "a", template="chatml")
         write_model(work / "long.gguf", "き" * 181)
-        write_model(work / "split.gguf", "unused", split=True)
+        write_model(work / "split.gguf", "unused", split="青".encode())
+        write_model(work / "mixed.gguf", "unused", split="Aé青🍵".encode())
+        write_model(work / "interrupted.gguf", "unused", split=b"\xc2" + "青".encode())
         binary = work / "test-llama"
         subprocess.run([
             "swiftc", "-F", framework, "-framework", "llama", "-Xlinker", "-rpath", "-Xlinker", framework,
