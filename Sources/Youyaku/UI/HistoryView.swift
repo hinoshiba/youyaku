@@ -2,7 +2,7 @@ import SwiftUI
 
 struct HistoryView: View {
     @EnvironmentObject var app: AppState
-    @State private var query = ""
+    @State private var search = HistorySearch()
     @State private var copiedID: UUID?
     @State private var expandedIDs: Set<UUID> = []
     // 選択モードと選択中の ID。まとめて削除に使う
@@ -13,28 +13,19 @@ struct HistoryView: View {
 
     // 削除確認の対象種別。1 つのダイアログで単一・複数・全部を扱う
     private enum PendingDelete {
-        case single(HistoryEntry)
+        case single(UUID)
         case selected(Set<UUID>)
         case all(Set<UUID>)
     }
 
-    private var filtered: [HistoryEntry] {
-        guard !query.isEmpty else { return app.history.entries }
-        return app.history.entries.filter {
-            $0.raw.localizedCaseInsensitiveContains(query) ||
-            $0.refined.localizedCaseInsensitiveContains(query)
-        }
-    }
-
     var body: some View {
-        // 検索フィルタは 1 レンダーにつき 1 回だけ評価する
-        let list = filtered
+        let list = search.results(in: app.history)
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                    TextField(tr("履歴を検索", "Search history"), text: $query)
+                    TextField(tr("履歴を検索", "Search history"), text: $search.text)
                         .textFieldStyle(.plain)
                 }
                 .padding(.horizontal, 10)
@@ -143,10 +134,10 @@ struct HistoryView: View {
             Image(systemName: "clock.arrow.circlepath")
                 .font(.system(size: 36))
                 .foregroundStyle(.tertiary)
-            Text(query.isEmpty ? tr("まだ履歴がありません", "No history yet") : tr("「\(query)」に一致する履歴はありません", "No history matching \"\(query)\""))
+            Text(search.text.isEmpty ? tr("まだ履歴がありません", "No history yet") : tr("「\(search.text)」に一致する履歴はありません", "No history matching \"\(search.text)\""))
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
-            if query.isEmpty {
+            if search.text.isEmpty {
                 Text(tr("\(app.settings.value.hotkey.display) で音声入力を始めましょう", "Press \(app.settings.value.hotkey.display) to start dictating"))
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
@@ -204,7 +195,7 @@ struct HistoryView: View {
                         .buttonStyle(.borderless)
 
                         Button {
-                            pendingDelete = .single(entry)
+                            pendingDelete = .single(entry.id)
                         } label: {
                             Image(systemName: "trash")
                                 .font(.system(size: 11))
@@ -295,8 +286,8 @@ struct HistoryView: View {
 
     private func perform(_ pending: PendingDelete) {
         switch pending {
-        case .single(let entry):
-            app.history.delete(entry)
+        case .single(let id):
+            app.history.delete(ids: [id])
         case .selected(let ids), .all(let ids):
             app.history.delete(ids: ids)
             exitSelectionMode()
