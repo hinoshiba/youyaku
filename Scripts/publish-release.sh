@@ -37,8 +37,16 @@ if [ ! -f "$DMG" ]; then
     exit 1
 fi
 
+# アセット名は版に依らず Youyaku.dmg で固定する(タグが版を分けるため)。
+# こうするとサイトは /releases/latest/download/Youyaku.dmg という固定リンクを使える。
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/youyaku-release.XXXXXXXXXX")
+trap 'rm -rf -- "$STAGE"' EXIT
+ASSET="$STAGE/${APP_NAME}.dmg"
+cp "$DMG" "$ASSET"
+python3 -B Scripts/check_update_feed.py --release-dmg "$ASSET" >/dev/null
+
 # 未公証の DMG は macOS 15 以降で起動できない。取り違えて公開しないよう、ここでも確認する
-if ! xcrun stapler validate "$DMG" >/dev/null 2>&1; then
+if ! xcrun stapler validate "$ASSET" >/dev/null 2>&1; then
     echo "!! $DMG に公証チケットが staple されていません(公証されていない DMG は配布できません)。" >&2
     exit 1
 fi
@@ -50,10 +58,9 @@ if ! IS_PRIVATE=$(gh repo view "$GITHUB_REPO" --json isPrivate --jq .isPrivate 2
     echo "!! $GITHUB_REPO の情報を取得できませんでした。gh auth login を確認してください。" >&2
     exit 1
 fi
-if [ "$IS_PRIVATE" = "true" ]; then
-    echo "!! $GITHUB_REPO は非公開リポジトリです。Releases のアセットは匿名ダウンロードできません。" >&2
-    echo "   このまま公開しても、アプリ内アップデートとサイトのダウンロードボタンは 404 になります。" >&2
-    echo "   リポジトリを公開してから実行してください(docs/RELEASE.md「配布物の置き場所」)。" >&2
+if [ "$IS_PRIVATE" != "false" ]; then
+    echo "!! $GITHUB_REPO の公開状態を確認できません。アップロードを中止しました。" >&2
+    echo "   Releases の匿名ダウンロードが可能か確認してください（docs/RELEASE.md）。" >&2
     exit 1
 fi
 
@@ -65,13 +72,6 @@ if ! git branch -r --contains "$HEAD_SHA" 2>/dev/null | grep -q .; then
     exit 1
 fi
 
-# アセット名は版に依らず Youyaku.dmg で固定する(タグが版を分けるため)。
-# こうするとサイトは /releases/latest/download/Youyaku.dmg という固定リンクを使える。
-STAGE="dist/release"
-rm -rf "$STAGE"
-mkdir -p "$STAGE"
-cp "$DMG" "$STAGE/${APP_NAME}.dmg"
-
 if gh release view "$TAG" --repo "$GITHUB_REPO" >/dev/null 2>&1; then
     echo "==> 既存のリリース $TAG にアセットをアップロード"
     if [ -z "$CLOBBER" ] \
@@ -81,17 +81,15 @@ if gh release view "$TAG" --repo "$GITHUB_REPO" >/dev/null 2>&1; then
         echo "   意図的に差し替える場合のみ: ./Scripts/publish-release.sh --clobber" >&2
         exit 1
     fi
-    gh release upload "$TAG" "$STAGE/${APP_NAME}.dmg" --repo "$GITHUB_REPO" $CLOBBER
+    gh release upload "$TAG" "$ASSET" --repo "$GITHUB_REPO" $CLOBBER
 else
     echo "==> リリース $TAG を作成(タグは $HEAD_SHA に付く)"
-    gh release create "$TAG" "$STAGE/${APP_NAME}.dmg" \
+    gh release create "$TAG" "$ASSET" \
         --repo "$GITHUB_REPO" \
         --target "$HEAD_SHA" \
         --title "$TAG" \
         --notes "Youyaku $VERSION"
 fi
-
-rm -rf "$STAGE"
 
 echo "==> 公開しました: https://github.com/${GITHUB_REPO}/releases/download/${TAG}/${APP_NAME}.dmg"
 echo
