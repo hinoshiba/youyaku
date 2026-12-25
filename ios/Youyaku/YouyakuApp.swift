@@ -9,6 +9,7 @@ struct YouyakuApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                .background(SnapshotPrivacy().allowsHitTesting(false).accessibilityHidden(true))
                 .environmentObject(app)
                 .tint(Brand.primary)
                 .onChange(of: scenePhase) { _, newPhase in
