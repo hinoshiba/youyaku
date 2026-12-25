@@ -26,6 +26,10 @@ jobs:
         run: |
           swiftc Sources/Youyaku/UI/HistoryPreview.swift Scripts/TestHistoryPreview.swift -o "$RUNNER_TEMP/test-preview"
           "$RUNNER_TEMP/test-preview"
+      - name: Check recording cancellation and retries
+        run: |
+          swiftc Sources/Youyaku/Speech/RecordingTransition.swift Scripts/TestRecordingTransition.swift -o "$RUNNER_TEMP/test-transition"
+          "$RUNNER_TEMP/test-transition"
       - name: Check both SwiftPM graphs without Apple binaries
         shell: bash
         run: |

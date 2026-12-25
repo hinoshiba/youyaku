@@ -51,6 +51,8 @@ enum Permissions {
             return EnsureResult(ok: false, message: tr("マイクへのアクセスが許可されていません。システム設定から許可してください。", "Microphone access is not allowed. Please allow it in System Settings."))
         }
 
+        // Do not open a second permission prompt after a canceled start.
+        guard !Task.isCancelled else { return EnsureResult(ok: false, message: "") }
         let speechStatus = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { status in
                 continuation.resume(returning: status)
