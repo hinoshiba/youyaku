@@ -6,6 +6,10 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if let issue = app.settings.storageIssue {
+                    let retry: (() -> Void)? = issue == .unsaved ? { app.settings.saveNow() } : nil
+                    StorageWarning(message: issue.message, retry: retry)
+                }
                 refineSection
                 premiseSection
                 speechSection
