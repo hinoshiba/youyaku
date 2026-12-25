@@ -9,7 +9,6 @@ struct YouyakuApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
-                .background(SnapshotPrivacy().allowsHitTesting(false).accessibilityHidden(true))
                 .environmentObject(app)
                 .tint(Brand.primary)
                 .onChange(of: scenePhase) { _, newPhase in
@@ -35,6 +34,12 @@ struct RootView: View {
     @EnvironmentObject var app: AppModel
     @State private var tab = 0
 
+    private var showsInitialGuidance: Bool {
+        tab == 0 && app.phase == .idle &&
+            app.settings.value.builtinModelFile == nil &&
+            (app.settings.value.activePremise?.text.isEmpty ?? true)
+    }
+
     var body: some View {
         TabView(selection: $tab) {
             DictateView(tab: $tab)
@@ -50,5 +55,10 @@ struct RootView: View {
                 .tabItem { Label(tr("設定", "Settings"), systemImage: "gearshape") }
                 .tag(3)
         }
+        .background(
+            SnapshotPrivacy(showsInitialGuidance: showsInitialGuidance)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        )
     }
 }
