@@ -13,6 +13,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  swift-dependency-graph:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check both SwiftPM graphs without Apple binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          for directory in . Scripts/eval; do
+            echo "Checking $directory"
+            (cd "$directory" && swift package show-dependencies --format json) | jq -e '.name and (.dependencies | type == "array")'
+          done
+
   xcodegen-drift:
     runs-on: macos-15
     timeout-minutes: 30
