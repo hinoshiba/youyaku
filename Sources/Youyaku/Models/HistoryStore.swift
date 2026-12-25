@@ -9,6 +9,35 @@ struct HistoryEntry: Identifiable, Codable, Hashable {
     var model: String
 }
 
+/// A search belongs to one view. Cache positions only so deleting a transcript
+/// does not leave a second copy of its text in a previous result.
+struct HistorySearch {
+    var text = "" {
+        didSet { cache = Cache() }
+    }
+
+    private final class Cache {
+        var match: (revision: UUID, locale: Locale, indices: [Int])?
+    }
+    private var cache = Cache()
+
+    @MainActor
+    func results(in store: HistoryStore) -> [HistoryEntry] {
+        let entries = store.entries
+        guard !text.isEmpty else { return entries }
+        let locale = Locale.current
+        if let match = cache.match, match.revision == store.revision, match.locale == locale {
+            return match.indices.map { entries[$0] }
+        }
+        let indices = entries.indices.filter { index in
+            entries[index].raw.localizedCaseInsensitiveContains(text) ||
+            entries[index].refined.localizedCaseInsensitiveContains(text)
+        }
+        cache.match = (store.revision, locale, indices)
+        return indices.map { entries[$0] }
+    }
+}
+
 @MainActor
 final class HistoryStore: ObservableObject {
     enum StorageIssue: Equatable {
@@ -33,7 +62,11 @@ final class HistoryStore: ObservableObject {
         }
     }
 
-    @Published private(set) var entries: [HistoryEntry] = []
+    // Both replacing the list and refining an entry in place invalidate searches.
+    fileprivate private(set) var revision = UUID()
+    @Published private(set) var entries: [HistoryEntry] = [] {
+        didSet { revision = UUID() }
+    }
     @Published private(set) var storageIssue: StorageIssue?
     private let file: LocalJSONFile
     private static let cap = 300

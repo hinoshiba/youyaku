@@ -12,11 +12,49 @@ enum TestLocalStorage {
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: root) }
         try sessions(in: root.appendingPathComponent("sessions"))
+        try search(in: root.appendingPathComponent("search"))
         try inaccessibleStart(in: root.appendingPathComponent("start"))
         try failedChanges(in: root.appendingPathComponent("changes"))
         try blockedBackup(in: root.appendingPathComponent("blocked"))
         try corruptFiles(in: root.appendingPathComponent("corrupt"))
         print("Local history and settings checks passed")
+    }
+
+    private static func search(in directory: URL) throws {
+        let store = HistoryStore(directory: directory)
+        let rawID = store.add(raw: "EARLY", refined: "", mode: .raw, model: "-")
+        let refinedID = store.add(raw: "later", refined: "か\u{3099}", mode: .clean, model: "test")
+        var search = HistorySearch()
+        precondition(search.results(in: store) == store.entries)
+        search.text = "early"
+        precondition(search.results(in: store).map(\.id) == [rawID])
+        var other = search
+        other.text = "が"
+        precondition(other.results(in: store).map(\.id) == [refinedID])
+        precondition(search.results(in: store).map(\.id) == [rawID])
+
+        store.updateRefined(id: refinedID, refined: "Early", mode: .clean, model: "test")
+        precondition(other.results(in: store).isEmpty)
+        precondition(search.results(in: store).map(\.id) == [refinedID, rawID])
+        store.updateRaw(id: rawID, raw: "early, updated")
+        precondition(search.results(in: store).map(\.id) == [rawID, refinedID])
+        store.updateRaw(id: rawID, raw: "changed")
+        precondition(search.results(in: store).map(\.id) == [refinedID])
+
+        try blocked(directory) {
+            store.delete(ids: [refinedID])
+            precondition(store.storageIssue == .deletionFailed([refinedID]))
+            precondition(search.results(in: store).map(\.id) == [refinedID])
+        }
+        store.retry()
+        precondition(search.results(in: store).isEmpty)
+        let added = store.add(raw: "EARLY", refined: "", mode: .raw, model: "-")
+        precondition(search.results(in: store).map(\.id) == [added])
+        let empty = HistoryStore(directory: directory.appendingPathComponent("other"))
+        precondition(search.results(in: empty).isEmpty)
+        precondition(search.results(in: store).map(\.id) == [added])
+        search.text = ""
+        precondition(search.results(in: store) == store.entries)
     }
 
     // Temporarily make a path inaccessible without changing process permissions.

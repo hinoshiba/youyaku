@@ -2,7 +2,7 @@ import SwiftUI
 
 struct HistoryView: View {
     @EnvironmentObject var app: AppModel
-    @State private var query = ""
+    @State private var search = HistorySearch()
     @State private var shareText: String?
     @State private var editMode: EditMode = .inactive   // 複数選択モードの状態
     @State private var selection: Set<UUID> = []         // 選択中のエントリ ID
@@ -10,21 +10,13 @@ struct HistoryView: View {
 
     // 削除確認の対象種別。1 つのダイアログで単一・複数・全部を扱う
     private enum PendingDelete {
-        case single(HistoryEntry)
+        case single(UUID)
         case selected(Set<UUID>)
         case all(Set<UUID>)
     }
 
-    private var filtered: [HistoryEntry] {
-        guard !query.isEmpty else { return app.history.entries }
-        return app.history.entries.filter {
-            $0.raw.localizedCaseInsensitiveContains(query) ||
-            $0.refined.localizedCaseInsensitiveContains(query)
-        }
-    }
-
     var body: some View {
-        let list = filtered
+        let list = search.results(in: app.history)
         return NavigationStack {
             Group {
                 if list.isEmpty {
@@ -43,7 +35,7 @@ struct HistoryView: View {
                         .onDelete { indexSet in
                             // スワイプ削除でも確認を挟むため、その場では消さず対象を控える
                             if let i = indexSet.first, list.indices.contains(i) {
-                                pendingDelete = .single(list[i])
+                                pendingDelete = .single(list[i].id)
                             }
                         }
                     }
@@ -51,7 +43,7 @@ struct HistoryView: View {
                 }
             }
             .navigationTitle(tr("履歴", "History"))
-            .searchable(text: $query, prompt: tr("履歴を検索", "Search history"))
+            .searchable(text: $search.text, prompt: tr("履歴を検索", "Search history"))
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     if editMode.isEditing {
@@ -117,11 +109,14 @@ struct HistoryView: View {
 
     @ViewBuilder
     private var emptyState: some View {
-        if let issue = app.history.storageIssue, app.history.entries.isEmpty {
+        if let issue = app.history.storageIssue {
             ScrollView {
-                StorageWarning(message: issue.message, retry: app.history.retry, deleting: issue.isDeletion)
-                    .frame(maxWidth: 420)
-                    .padding()
+                VStack(spacing: 20) {
+                    StorageWarning(message: issue.message, retry: app.history.retry, deleting: issue.isDeletion)
+                        .frame(maxWidth: 420)
+                    if !app.history.entries.isEmpty { noResults }
+                }
+                .padding()
             }
         } else {
             noResults
@@ -132,7 +127,7 @@ struct HistoryView: View {
         VStack(spacing: 10) {
             Image(systemName: "clock.arrow.circlepath")
                 .font(.system(size: 36)).foregroundStyle(.tertiary)
-            Text(query.isEmpty ? tr("まだ履歴がありません", "No history yet")
+            Text(search.text.isEmpty ? tr("まだ履歴がありません", "No history yet")
                                : tr("一致する履歴はありません", "No matching history"))
                 .font(.system(size: 14)).foregroundStyle(.secondary)
         }
@@ -187,8 +182,8 @@ struct HistoryView: View {
 
     private func perform(_ pending: PendingDelete) {
         switch pending {
-        case .single(let entry):
-            app.history.delete(entry)
+        case .single(let id):
+            app.history.delete(ids: [id])
         case .selected(let ids), .all(let ids):
             app.history.delete(ids: ids)
             exitEditMode()
