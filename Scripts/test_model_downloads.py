@@ -42,14 +42,16 @@ class Fixture(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         binary = Path(temp) / "test-downloads"
-        subprocess.run(["swiftc", SOURCES / "LLM/ModelStore.swift", SOURCES / "Models/Settings.swift",
+        subprocess.run(["swiftc", SOURCES / "LLM/ModelStore.swift", SOURCES / "LLM/BuiltinCatalog.swift",
+                        SOURCES / "Models/Settings.swift",
                         SOURCES / "Support/L10n.swift", SOURCES / "Support/Theme.swift",
                         ROOT / "Scripts/TestModelDownloads.swift", "-o", binary], check=True)
         with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
             server.requests = []
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                subprocess.run([binary, f"http://127.0.0.1:{server.server_port}/"], timeout=90, check=True)
+                subprocess.run([binary, f"http://127.0.0.1:{server.server_port}/", ROOT / "Scripts/eval/models.json"],
+                               timeout=90, check=True)
             finally:
                 server.shutdown()
             assert server.requests[:2] == [("/first", 0), ("/second", 0)], server.requests
