@@ -28,6 +28,19 @@ enum TestLlamaEngine {
         precondition(long == String(repeating: "き", count: 5 * 181))
         let split = try await generate("split", tokens: 15)
         precondition(split == String(repeating: "青", count: 5))
+        // A malformed lead byte must not consume the start of a valid scalar.
+        // Cutting the budget mid-scalar must match decoding the entire prefix.
+        for (name, bytes) in [
+            ("mixed", Array("Aé青🍵".utf8)),
+            ("interrupted", [0xc2] + Array("青".utf8)),
+        ] {
+            let repeated = bytes + bytes
+            for budget in 0...repeated.count {
+                let expected = String(decoding: repeated.prefix(budget), as: UTF8.self)
+                let result = try await generate(name, tokens: budget)
+                precondition(result == expected, "Incorrect text at token limit \(budget) for \(name)")
+            }
+        }
         do {
             _ = try await generate("65537")
             preconditionFailure("Oversized pieces must not silently disappear")
