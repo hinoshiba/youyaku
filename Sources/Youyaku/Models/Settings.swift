@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -252,65 +253,178 @@ struct AppSettings: Codable {
 
 // MARK: - ストア
 
-/// Never treat an inaccessible file as a new profile. Only a missing file or a
-/// successfully preserved, undecodable file allows starting from an empty value.
-struct LocalJSONFile {
-    let url: URL
+/// Protect one application-owned file. Loads observe an atomic snapshot.
+/// Cooperating writers compare that snapshot under a short directory lock.
+@MainActor
+final class LocalJSONFile {
+    struct Conflict: Error {}
 
-    func load<Value: Decodable>(_ type: Value.Type) throws -> Value? {
-        do {
-            // Ask only for the file type. A missing parent differs from an inaccessible one.
-            let current = URL(fileURLWithPath: url.path)
-            guard try current.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+    // Our atomic writes replace the inode. Also recognize in-place changes
+    // without keeping another unencrypted copy of the user's text.
+    private struct Revision: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modified: timespec
+        let changed: timespec
+
+        init(_ info: stat) throws {
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink <= 1 else {
                 throw CocoaError(.fileReadUnknown)
             }
-        } catch CocoaError.fileReadNoSuchFile {
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modified = info.st_mtimespec
+            changed = info.st_ctimespec
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.device == rhs.device && lhs.inode == rhs.inode && lhs.size == rhs.size &&
+                lhs.modified.tv_sec == rhs.modified.tv_sec && lhs.modified.tv_nsec == rhs.modified.tv_nsec &&
+                lhs.changed.tv_sec == rhs.changed.tv_sec && lhs.changed.tv_nsec == rhs.changed.tv_nsec
+        }
+    }
+
+    private let url: URL
+    private var revision: Revision?
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    private func openDirectory(create: Bool = false) throws -> Int32? {
+        let directory = url.deletingLastPathComponent()
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        if fd >= 0 { return fd }
+        guard errno == ENOENT else { throw CocoaError(.fileReadUnknown) }
+        guard create else { return nil }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return try openDirectory()
+    }
+
+    private func withLock<T>(_ directory: Int32, _ body: () throws -> T) throws -> T {
+        // Never wait for another instance on the UI thread.
+        guard flock(directory, LOCK_EX | LOCK_NB) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { flock(directory, LOCK_UN) }
+        return try body()
+    }
+
+    private func current(in directory: Int32) throws -> Revision? {
+        var info = stat()
+        if fstatat(directory, url.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+            return try Revision(info)
+        }
+        if errno == ENOENT { return nil }
+        throw CocoaError(.fileReadUnknown)
+    }
+
+    private func read(in directory: Int32) throws -> (data: Data, revision: Revision)? {
+        let fd = openat(directory, url.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ENOENT { return nil }
+            throw CocoaError(.fileReadUnknown)
+        }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
+        // An unlocked reader may hold the complete previous inode after
+        // another process replaced it. Never accept multiple hard links.
+        var version = try Revision(info)
+        #if os(macOS)
+        if info.st_mode & 0o077 != 0 {
+            // Tighten legacy permissions through the checked descriptor only.
+            guard fchmod(fd, info.st_mode & 0o600) == 0, fstat(fd, &info) == 0 else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            version = try Revision(info)
+        }
+        #endif
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        return (try handle.readToEnd() ?? Data(), version)
+    }
+
+    func load<Value: Decodable>(_ type: Value.Type) throws -> Value? {
+        guard let directory = try openDirectory() else {
+            revision = nil
             return nil
         }
-        let data = try Data(contentsOf: url)
+        defer { close(directory) }
+        guard let snapshot = try read(in: directory) else {
+            revision = nil
+            return nil
+        }
         do {
-            return try JSONDecoder().decode(type, from: data)
+            let value = try JSONDecoder().decode(type, from: snapshot.data)
+            revision = snapshot.revision
+            return value
         } catch {
-            let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-            let backup = url.appendingPathExtension("corrupt-\(stamp)-\(UUID().uuidString)")
-            #if os(macOS)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            #endif
-            try FileManager.default.moveItem(at: url, to: backup)
+            // Never quarantine a newer file that appeared while decoding.
+            try withLock(directory) {
+                guard try current(in: directory) == snapshot.revision else { throw Conflict() }
+                let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+                let name = url.lastPathComponent
+                let backup = "\(name).corrupt-\(stamp)-\(UUID().uuidString)"
+                guard renameat(directory, name, directory, backup) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            }
+            revision = nil
             return nil
         }
     }
 
-    func write(_ data: Data) throws {
-        let directory = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        #if os(macOS)
+    func write(_ data: Data, reconcile: ((Data?) throws -> Data)? = nil) throws {
+        guard let directory = try openDirectory(create: true) else { throw CocoaError(.fileWriteUnknown) }
+        defer { close(directory) }
+        try withLock(directory) {
+            let observed = try current(in: directory)
+            let output: Data
+            if observed != revision {
+                guard let reconcile else { throw Conflict() }
+                let current = try read(in: directory)
+                output = try reconcile(current?.data)
+            } else {
+                output = data
+            }
+            #if os(macOS)
+            try replace(output, in: directory)
+            #else
+            try output.write(to: url, options: SettingsStore.writeOptions)
+            #endif
+            revision = try current(in: directory)
+        }
+    }
+
+    #if os(macOS)
+    private func replace(_ data: Data, in directory: Int32) throws {
         // Keep drafts private from the first byte, including before the atomic rename.
-        let temporary = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
-        let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        let temporary = ".\(UUID().uuidString).tmp"
+        let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { _ = unlink(temporary.path) }
+        defer { _ = unlinkat(directory, temporary, 0) }
         try handle.write(contentsOf: data)
         try handle.close()
-        guard rename(temporary.path, url.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
-        #else
-        try data.write(to: url, options: SettingsStore.writeOptions)
-        #endif
+        guard renameat(directory, temporary, directory, url.lastPathComponent) == 0 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
     }
+    #endif
 }
 
 @MainActor
 final class SettingsStore: ObservableObject {
     enum StorageIssue {
-        case unreadable, unsaved
+        case unreadable, unsaved, conflict
 
         var message: String {
             switch self {
             case .unreadable:
                 return tr("保存済みの設定を読み込めません。この間の変更は保存されません。アプリを開き直してください。",
                           "Saved settings are unavailable. Changes are temporary. Reopen the app to reload your settings.")
+            case .conflict:
+                return tr("設定がほかで変更されました。この変更は未保存です。アプリを開き直して確認してください。",
+                          "Settings changed elsewhere. Your changes are unsaved. Reopen the app to review the saved settings.")
             case .unsaved:
                 return tr("設定を保存できませんでした。", "Could not save your settings.")
             }
@@ -321,10 +435,14 @@ final class SettingsStore: ObservableObject {
     @Published var value: AppSettings {
         didSet {
             L10n.current = value.uiLanguage
-            if storageIssue != .unreadable { scheduleSave() }
+            if storageIssue != .unreadable {
+                needsSave = true
+                scheduleSave()
+            }
         }
     }
 
+    private var needsSave = false
     private var saveWork: DispatchWorkItem?
     private let file: LocalJSONFile
 
@@ -336,7 +454,9 @@ final class SettingsStore: ObservableObject {
     init(directory: URL = SettingsStore.directory) {
         file = LocalJSONFile(url: directory.appendingPathComponent("settings.json"))
         do {
-            value = try file.load(AppSettings.self) ?? AppSettings()
+            let loaded = try file.load(AppSettings.self)
+            value = loaded ?? AppSettings()
+            needsSave = loaded == nil
         } catch {
             value = AppSettings()
             storageIssue = .unreadable
@@ -355,14 +475,17 @@ final class SettingsStore: ObservableObject {
         saveWork?.cancel()
         saveWork = nil
         // Startup and termination can both request a save without a user edit.
-        guard storageIssue != .unreadable else { return }
+        guard storageIssue != .unreadable, needsSave else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
             try file.write(encoder.encode(value))
+            needsSave = false
             if storageIssue != nil { storageIssue = nil }
+        } catch is LocalJSONFile.Conflict {
+            if storageIssue != .conflict { storageIssue = .conflict }
         } catch {
-            storageIssue = .unsaved
+            if storageIssue != .unsaved { storageIssue = .unsaved }
         }
     }
 
