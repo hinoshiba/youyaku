@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 @main
 enum TestOllamaClient {
@@ -58,7 +59,8 @@ enum TestOllamaClient {
             check(text == "確認", "chat " + path)
             await pull()
             check(client.lastError == nil, "pull " + path)
-            await client.delete("fixture")
+            guard let row = client.installed.first else { return false }
+            await client.delete(row)
             check(client.lastError == nil, "delete " + path)
         }
         for path in ["/interrupted", "/empty", "/malformed", "/stream-error", "/error-at-end"] {
@@ -134,10 +136,81 @@ enum TestOllamaClient {
             settings.value.ollamaHost = base + "/direct"
             await client.refresh()
             check(client.lastError == nil, "recovery " + path)
-            settings.value.ollamaHost = base + path
-            await client.delete("fixture")
+            settings.value.ollamaHost = base + "/reject-" + path.dropFirst()
+            await client.refresh()
+            guard let row = client.installed.first else { return false }
+            await client.delete(row)
             check(client.lastError != nil, "failed delete " + path)
         }
+        // Hold the response until after the other operation has completed.
+        let control = URLSession(configuration: .ephemeral)
+        defer { control.invalidateAndCancel() }
+        func signal(_ key: String, _ operation: String) async {
+            let url = URL(string: base + "/control/" + key + "/" + operation)!
+            let response = try? await control.data(from: url).1
+            check((response as? HTTPURLResponse)?.statusCode == 200, key + " " + operation)
+        }
+
+        settings.value.ollamaHost = base + "/direct"
+        await client.refresh()
+        guard let selected = client.installed.first else { return false }
+        var publications = 0
+        let observer = client.objectWillChange.sink { publications += 1 }
+        await client.refresh()
+        observer.cancel()
+        check(publications == 0, "unchanged server refresh")
+        settings.value.ollamaHost = " " + base + "/direct "
+        check(client.installed.first == selected && client.status.isRunning, "trimmed host")
+        settings.value.ollamaHost = base + "/new"
+        check(client.installed.isEmpty && client.status == .unknown, "clear previous server")
+        await client.refresh()
+        check(client.installed.map(\.name) == ["fixture"], "same model name on second server")
+        await client.delete(selected)
+        settings.value.ollamaHost = base + "/direct"
+        await client.refresh()
+        await client.delete(selected) // Back at the same URL, the previous row is still retired.
+
+        settings.value.ollamaHost = base + "/broken-list"
+        await client.refresh()
+        check(client.installed.isEmpty, "unreadable list on new server")
+
+        settings.value.ollamaHost = base + "/version-late"
+        let oldRefresh = Task { await client.refresh() }
+        await signal("version-late", "wait")
+        settings.value.ollamaHost = base + "/new"
+        await client.refresh()
+        await signal("version-late", "release")
+        await oldRefresh.value
+        check(client.status == .running(version: "fixture"), "late server status")
+
+        settings.value.ollamaHost = base + "/tags-late"
+        let oldList = Task { await client.refreshModels() }
+        await signal("tags-late", "wait")
+        await client.refreshModels()
+        await signal("tags-late", "release")
+        await oldList.value
+        check(client.installed.map(\.name) == ["fixture"], "latest list on same server")
+
+        settings.value.ollamaHost = base + "/delete-late"
+        await client.refresh()
+        guard let deleting = client.installed.first else { return false }
+        let oldDelete = Task { await client.delete(deleting) }
+        await signal("delete-late", "wait")
+        settings.value.ollamaHost = base + "/new"
+        await client.refresh()
+        await signal("delete-late", "release")
+        await oldDelete.value
+        check(client.lastError == nil, "late delete error")
+
+        settings.value.ollamaHost = base + "/pull-late"
+        client.pull("fixture")
+        await signal("pull-late", "wait")
+        settings.value.ollamaHost = base + "/retry"
+        check(!client.isPulling, "old pull is detached")
+        await signal("pull-late", "release")
+        await pull()
+        check(client.lastError == nil, "new server same-name download")
+
         settings.value.ollamaHost = "relative"
         let text = try? await chat()
         check(text == nil, "invalid host")

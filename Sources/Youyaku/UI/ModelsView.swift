@@ -620,7 +620,7 @@ struct ModelsView: View {
             Spacer()
 
             Button {
-                Task { await app.ollama.delete(model.name) }
+                Task { await app.ollama.delete(model) }
             } label: {
                 Image(systemName: "trash")
                     .foregroundStyle(.secondary)

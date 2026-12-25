@@ -13,6 +13,18 @@ class Fixture(BaseHTTPRequestHandler):
         pass
 
     def handle_api(self):
+        if self.path.startswith("/control/"):
+            _, _, key, operation = self.path.split("/")
+            arrived, release = self.server.gates[key]
+            if operation == "release":
+                release.set()
+                ready = True
+            else:
+                ready = arrived.wait(4)
+            self.send_response(200 if ready else 408)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         base, _, action = self.path.strip("/").split("/")
         self.server.requests.append((self.command, base, action, self.headers.get("Cookie"), data))
@@ -25,6 +37,21 @@ class Fixture(BaseHTTPRequestHandler):
             "chat": [{"message": {"content": "確"}}, {"message": {"content": "認"}, "done": True}],
             "delete": [{}],
         }[action]
+        if base in self.server.gates:
+            arrived, release = self.server.gates[base]
+            if action == base.partition("-")[0] and not arrived.is_set():
+                arrived.set()
+                release.wait(5)
+                if action == "version":
+                    payload = [{"version": "late"}]
+                elif action == "tags":
+                    payload = [{"models": [{"name": "late", "size": 7}]}]
+                elif action == "delete":
+                    status = 503
+        if base == "broken-list" and action == "tags":
+            payload = [{"unexpected": []}]
+        if action == "delete" and base.startswith("reject-"):
+            base = base.removeprefix("reject-")
         if base in ("same", "permanent", "other"):
             status = 308 if base == "permanent" else 307
             port = self.server.other if base == "other" else self.server.server_port
@@ -85,6 +112,11 @@ def exercise(binary):
             ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as other:
         server.other = other.server_port
         server.resume = threading.Event()
+        server.gates = {
+            key: (threading.Event(), threading.Event())
+            for key in ("version-late", "tags-late", "delete-late", "pull-late")
+        }
+        other.gates = {}
         for target in (server, other):
             target.requests = []
             threading.Thread(target=target.serve_forever, daemon=True).start()
@@ -98,6 +130,10 @@ def exercise(binary):
         assert all(cookie is None for _, _, _, cookie, _ in server.requests)
         for path in ("interrupted", "empty", "malformed", "stream-error", "error-at-end", "hold"):
             assert not any(base == path and action == "tags" for _, base, action, _, _ in server.requests)
+        deletes = [r[1] for r in server.requests if r[2] == "delete"]
+        assert "new" not in deletes and deletes.count("direct") == 1, "Stale delete sent"
+        assert sum(base == "new" and action == "tags" for _, base, action, _, _ in server.requests) == 3
+        assert sum(base == "retry" and action == "pull" for _, base, action, _, _ in server.requests) == 2
         for base in ("direct", "forwarded"):
             requests = [r for r in server.requests if r[1] == base]
             assert {r[2] for r in requests} == {"version", "tags", "pull", "delete", "chat"}
