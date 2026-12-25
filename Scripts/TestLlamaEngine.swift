@@ -7,11 +7,13 @@ enum TestLlamaEngine {
         defer { engine.unloadSync() }
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
 
-        func generate(_ name: String, tokens: Int = 5) async throws -> String {
+        func generate(
+            _ name: String, tokens: Int = 5, system: String = "", user: String = "入力"
+        ) async throws -> String {
             let url = root.appendingPathComponent(name + ".gguf")
             var text = ""
             for try await piece in engine.chatStream(
-                modelPath: url.path, system: "", user: "入力", temperature: 0, maxTokens: tokens
+                modelPath: url.path, system: system, user: user, temperature: 0, maxTokens: tokens
             ) {
                 text += piece
             }
@@ -34,6 +36,28 @@ enum TestLlamaEngine {
             precondition(next == "aaaaa")
         }
         print("Local inference passed for split UTF-8, resized pieces and error recovery")
+
+        // This synthetic vocabulary uses one token per ASCII byte here.
+        // The ChatML wrapper and special tokens add 52 to the user input.
+        let largest = String(repeating: "x", count: 3_787)
+        let accepted = try await generate("chatml", tokens: 1, user: largest)
+        precondition(accepted == "a")
+        for (context, input) in [
+            ("", largest + "x"),
+            ("", String(repeating: "あ", count: 6_000)),
+            ("", "前半\0後半"),
+            ("指示\0続き", "入力"),
+        ] {
+            do {
+                _ = try await generate("chatml", tokens: 1, system: context, user: input)
+                preconditionFailure("Invalid or oversized prompts must not produce a partial result")
+            } catch let error as YouyakuError {
+                precondition(error.message.contains("NUL") == (context + input).utf8.contains(0))
+            }
+        }
+        let afterError = try await generate("chatml", system: "整形", user: "次の入力")
+        precondition(afterError == "aaaaa")
+        print("Local inference passed for ChatML limits, NUL rejection and recovery")
 
         // Replace the file without changing the path or byte count. The next
         // request must use the new contents and deletion must retire the model.

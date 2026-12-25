@@ -193,24 +193,23 @@ final class LlamaEngine: @unchecked Sendable {
             throw YouyakuError(tr("モデルの語彙を取得できません", "Could not read the model vocabulary"))
         }
 
-        let prompt = buildPrompt(model: model, system: system, user: user)
+        let prompt = try buildPrompt(model: model, system: system, user: user)
 
-        // トークナイズ
+        // バイト数は C API に渡す長さ。トークンの確保量はコンテキストの
+        // 上限までに抑える。領域不足を表す負の必要数も、長すぎる入力として扱う。
         guard !isCancelled() else { throw CancellationError() }
-        let promptBytes = Array(prompt.utf8)
-        var tokens = [llama_token](repeating: 0, count: promptBytes.count + 16)
+        let nCtx: UInt32 = 4096
+        let limit = Int(nCtx) - 256
+        guard let bytes = Int32(exactly: prompt.utf8.count) else { throw Self.promptTooLong }
+        var tokens = [llama_token](repeating: 0, count: min(Int(bytes) + 16, limit))
         let nTokens = prompt.withCString { cstr in
-            llama_tokenize(vocab, cstr, Int32(promptBytes.count), &tokens, Int32(tokens.count), true, true)
+            llama_tokenize(vocab, cstr, bytes, &tokens, Int32(tokens.count), true, true)
         }
-        guard nTokens > 0 else {
+        guard nTokens > -limit, nTokens < limit else { throw Self.promptTooLong }
+        guard nTokens > 0, nTokens <= tokens.count else {
             throw YouyakuError(tr("プロンプトのトークナイズに失敗しました", "Failed to tokenize the prompt"))
         }
         tokens.removeLast(tokens.count - Int(nTokens))
-
-        let nCtx: UInt32 = 4096
-        guard Int(nTokens) < Int(nCtx) - 256 else {
-            throw YouyakuError(tr("前提や入力が長すぎます。前提プリセットを短くしてください。", "The context or input is too long. Try shortening your context preset."))
-        }
 
         // コンテキスト(生成ごとに作成・破棄)
         guard !isCancelled() else { throw CancellationError() }
@@ -297,19 +296,31 @@ final class LlamaEngine: @unchecked Sendable {
         }
     }
 
+    private static var promptTooLong: YouyakuError {
+        YouyakuError(tr("前提や入力が長すぎます。前提プリセットを短くしてください。",
+                       "The context or input is too long. Try shortening your context preset."))
+    }
+
     // モデル内蔵のチャットテンプレートを適用。失敗時は段階的にフォールバック
-    private func buildPrompt(model: OpaquePointer, system: String, user: String) -> String {
+    private func buildPrompt(model: OpaquePointer, system: String, user: String) throws -> String {
+        guard system.utf8.count + user.utf8.count <= Int(Int32.max) else { throw Self.promptTooLong }
         let tmpl = llama_model_chat_template(model, nil)
 
         if let tmpl {
+            // テンプレート API は NUL 終端。途中で切れた文章を整形結果として
+            // 確定せず、呼び出し側の原文表示に戻す。
+            guard Self.fitsCString(system), Self.fitsCString(user) else {
+                throw YouyakuError(tr("前提または入力に NUL 文字が含まれています。",
+                                      "The context or input contains a NUL character."))
+            }
             // 1) system + user
             if !system.isEmpty,
-               let p = applyTemplate(tmpl, messages: [("system", system), ("user", user)]) {
+               let p = applyTemplate(tmpl, system: system, user: user) {
                 return p
             }
             // 2) テンプレートが system 非対応(Gemma 等)→ user に統合
             let merged = system.isEmpty ? user : "\(system)\n\n---\n\n\(user)"
-            if let p = applyTemplate(tmpl, messages: [("user", merged)]) {
+            if let p = applyTemplate(tmpl, user: merged) {
                 return p
             }
         }
@@ -322,26 +333,37 @@ final class LlamaEngine: @unchecked Sendable {
         return out
     }
 
-    private func applyTemplate(_ tmpl: UnsafePointer<CChar>, messages: [(String, String)]) -> String? {
-        var cMessages: [llama_chat_message] = messages.map {
-            llama_chat_message(role: strdup($0.0), content: strdup($0.1))
-        }
-        defer {
-            for m in cMessages {
-                free(UnsafeMutableRawPointer(mutating: m.role))
-                free(UnsafeMutableRawPointer(mutating: m.content))
+    private static func fitsCString(_ text: String) -> Bool {
+        text.withCString { strlen($0) == text.utf8.count }
+    }
+
+    /// メッセージのポインタは llama_chat_apply_template の呼び出し中だけ有効。
+    /// String の領域を借り、メッセージごとの strdup と手動解放を避ける。
+    private func applyTemplate(_ tmpl: UnsafePointer<CChar>, system: String = "", user: String) -> String? {
+        func render(_ messages: [llama_chat_message]) -> String? {
+            let bytes = system.utf8.count + user.utf8.count
+            var buf = [CChar](repeating: 0, count: min(16_384, max(2048, bytes + 1024)))
+            var n = llama_chat_apply_template(tmpl, messages, messages.count, true, &buf, Int32(buf.count))
+            if n >= buf.count {
+                guard n < Int32.max else { return nil }
+                buf = [CChar](repeating: 0, count: Int(n) + 1)
+                n = llama_chat_apply_template(tmpl, messages, messages.count, true, &buf, Int32(buf.count))
             }
+            guard n > 0, n < buf.count else { return nil }
+            return buf.withUnsafeBytes { String(decoding: $0.prefix(Int(n)), as: UTF8.self) }
         }
 
-        let totalChars = messages.reduce(0) { $0 + $1.1.utf8.count }
-        var buf = [CChar](repeating: 0, count: max(2048, totalChars * 2 + 1024))
-        var n = llama_chat_apply_template(tmpl, &cMessages, cMessages.count, true, &buf, Int32(buf.count))
-        if n > Int32(buf.count) {
-            buf = [CChar](repeating: 0, count: Int(n) + 64)
-            n = llama_chat_apply_template(tmpl, &cMessages, cMessages.count, true, &buf, Int32(buf.count))
+        return "user".withCString { role in
+            user.withCString { content in
+                let message = llama_chat_message(role: role, content: content)
+                guard !system.isEmpty else { return render([message]) }
+                return "system".withCString { systemRole in
+                    system.withCString { systemContent in
+                        render([llama_chat_message(role: systemRole, content: systemContent), message])
+                    }
+                }
+            }
         }
-        guard n > 0 else { return nil }
-        return String(decoding: buf[0..<Int(n)].map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
     private static func validUTF8PrefixLength(_ bytes: [UInt8]) -> Int {
