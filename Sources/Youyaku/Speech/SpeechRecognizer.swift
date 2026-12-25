@@ -35,7 +35,9 @@ final class SpeechRecognizer: ObservableObject {
     private var finishContinuation: CheckedContinuation<String, Never>?
     private var stopFallbackWork: DispatchWorkItem?
     private var bestTranscript = ""
-    private var lastVoiceAt = Date()
+    private var lastVoiceBeforeTap = ContinuousClock.now
+    private var lastVoiceAt: ContinuousClock.Instant { inputTap?.lastVoiceAt ?? lastVoiceBeforeTap }
+    private var recordingID = UUID()
     private var autoStopTimer: Timer?
 
     private var inputTap: SpeechInputTap?
@@ -56,23 +58,13 @@ final class SpeechRecognizer: ObservableObject {
     private var committedText = ""            // 確定済み発話の累積
     private var liveSegment = ""              // 認識中の最新発話(未確定・毎回丸ごと置き換え)
     private var lastCommitted = ""            // 直前に確定した発話の全文(重複通知の除去用)
-    private var lastCommittedAt = Date.distantPast  // 除去は確定直後の短時間のみ有効(繰り返し発話を食わないため)
-    private var lastPartialChangeAt = Date()  // 暫定文が最後に変化した時刻(無音判定用)
+    private var lastCommittedAt: ContinuousClock.Instant?  // 除去は確定直後の短時間のみ有効(繰り返し発話を食わないため)
+    private var lastPartialChangeAt = ContinuousClock.now  // 暫定文が最後に変化した時刻(無音判定用)
     private var taskGeneration = 0            // 再開前の古いタスクの遅延コールバックを無視するための世代番号
     private var restartsWithoutProgress = 0   // エラー連発時の無限再開を防ぐ
     private var segmentTimer: Timer?          // 無音での能動的区切り + 監視(下記)
-    private var taskStartedAt = Date()        // 現在の認識タスクの開始時刻
+    private var taskStartedAt = ContinuousClock.now        // 現在の認識タスクの開始時刻
     private var reconfigurationWork: DispatchWorkItem?
-
-    private static let segmentSilence: TimeInterval = 1.6
-    // 声は入っているのに認識結果が止まっている(タスクの無音死)とみなすまでの時間
-    private static let stallTimeout: TimeInterval = 6.0
-    // macOS の音声認識はタスクあたり約 1 分の連続認識制限がある(Apple 公式ガイダンス)。
-    // 上限に当たって切断される前に、発話の切れ目でタスクを予防的に継ぎ直す
-    private static let taskRotateAfter: TimeInterval = 45
-    private static let taskHardRotateAfter: TimeInterval = 55
-    // 予防交代を語の途中で行わないための最小の無音幅(0.4 秒だと単語を割ることがある)
-    private static let softRotateGap: TimeInterval = 0.8
 
     init() {
         // 入出力デバイスの変更(AirPods 接続等)でオーディオエンジンが停止すると
@@ -158,11 +150,12 @@ final class SpeechRecognizer: ObservableObject {
         committedText = resumingFrom.trimmingCharacters(in: .whitespacesAndNewlines)
         liveSegment = ""
         lastCommitted = ""
-        lastCommittedAt = .distantPast
+        lastCommittedAt = nil
         bestTranscript = committedText
         partial = committedText
-        lastVoiceAt = Date()
-        lastPartialChangeAt = Date()
+        recordingID = UUID()
+        lastVoiceBeforeTap = .now
+        lastPartialChangeAt = lastVoiceBeforeTap
         restartsWithoutProgress = 0
         let req = makeRequest(config, recognizer: rec)
         request = req
@@ -204,13 +197,14 @@ final class SpeechRecognizer: ObservableObject {
         guard format.sampleRate.isFinite, format.sampleRate > 0, format.channelCount > 0 else {
             throw YouyakuError(tr("マイク入力を取得できません。入力デバイスを確認してください。", "Could not capture microphone input. Check your input device."))
         }
-        let tap = SpeechInputTap(request)
+        let tap = SpeechInputTap(request, level: level, lastVoiceAt: lastVoiceAt)
         inputTap = tap
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable [weak self] buffer, _ in
-            guard let rms = tap.append(buffer) else { return }
+            guard tap.append(buffer) else { return }
             Task { @MainActor [weak self] in
-                guard let self, self.inputTap === tap else { return }
-                self.updateLevel(rms)
+                guard let self, self.inputTap === tap, let level = tap.takeLevel(),
+                      self.isRunning, self.level != level else { return }
+                self.level = level
             }
         }
 
@@ -249,8 +243,8 @@ final class SpeechRecognizer: ObservableObject {
         request = newRequest
         liveSegment = ""
         lastCommitted = ""
-        lastCommittedAt = .distantPast
-        lastPartialChangeAt = Date()
+        lastCommittedAt = nil
+        lastPartialChangeAt = .now
 
         do {
             try startAudio(with: newRequest)
@@ -290,7 +284,7 @@ final class SpeechRecognizer: ObservableObject {
     private func startTask() {
         guard let rec = recognizer, let req = request else { return }
         taskGeneration += 1
-        taskStartedAt = Date()
+        taskStartedAt = .now
         let gen = taskGeneration
         task = rec.recognitionTask(with: req) { [weak self] result, error in
             Task { @MainActor [weak self] in self?.handle(result, error, generation: gen) }
@@ -299,7 +293,7 @@ final class SpeechRecognizer: ObservableObject {
 
     private func removeInputTap() {
         guard let tap = inputTap else { return }
-        tap.invalidate()
+        lastVoiceBeforeTap = tap.invalidate()
         inputTap = nil
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
@@ -341,53 +335,30 @@ final class SpeechRecognizer: ObservableObject {
         task = nil
         liveSegment = ""            // 新タスクの formattedString は最初から始まる
         lastCommitted = ""          // 新タスクの結果に古い確定文は含まれない
-        lastCommittedAt = .distantPast
-        lastPartialChangeAt = Date()
+        lastCommittedAt = nil
+        lastPartialChangeAt = .now
         startTask()
     }
 
     // 定期監視: ①無音での能動的区切り ②認識タスクの無音死からの自動復旧
     // ③OS の連続認識制限(約1分)に達する前の予防的な継ぎ直し
     private func startSegmentTimer() {
+        let id = recordingID
         segmentTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning else { return }
-                let now = Date()
-
-                // ① 無音での区切り(「マイクレベル」と「暫定文の変化」の両方が止まっている時)
-                if !self.liveSegment.isEmpty {
-                    let quietFor = now.timeIntervalSince(max(self.lastVoiceAt, self.lastPartialChangeAt))
-                    if quietFor > Self.segmentSilence {
-                        self.commitLiveSegment()
-                        self.restartRecognition()
-                        return
-                    }
+                guard let self, self.isRunning, self.recordingID == id else { return }
+                switch RecordingTiming.action(
+                    hasLiveSegment: !self.liveSegment.isEmpty,
+                    lastVoice: self.lastVoiceAt,
+                    lastChange: self.lastPartialChangeAt,
+                    taskStart: self.taskStartedAt
+                ) {
+                case .keepListening: return
+                case .rotate: self.restartsWithoutProgress = 0
+                case .restart: break
                 }
-
-                // ② 声は入り続けているのに認識結果が止まっている = タスクが無言で死んでいる。
-                //    ここまでの内容を保持したまま自動で継ぎ直す(ユーザーには中断が見えない)
-                let voiceActive = now.timeIntervalSince(self.lastVoiceAt) < 1.0
-                if voiceActive, now.timeIntervalSince(self.lastPartialChangeAt) > Self.stallTimeout {
-                    self.commitLiveSegment()
-                    self.restartRecognition()
-                    return
-                }
-
-                // ③ 連続認識の上限(約1分)に当たる前に予防交代。
-                //    回すべき対象(暫定文または直近の発話)がある時だけ行う。
-                //    長い無音中に空タスクを無駄に作り直さない(無用な churn とカウンタ誤累積を防ぐ)
-                let taskAge = now.timeIntervalSince(self.taskStartedAt)
-                let quiet = now.timeIntervalSince(self.lastVoiceAt)
-                let hasContent = !self.liveSegment.isEmpty || quiet < 1.0
-                if hasContent,
-                   taskAge > Self.taskHardRotateAfter ||
-                   (taskAge > Self.taskRotateAfter && quiet > Self.softRotateGap) {
-                    // 上限まで生きた=パイプラインは正常。エラーカウンタをクリアして
-                    // 無音中のタスクエラー累積による誤停止を防ぐ
-                    self.restartsWithoutProgress = 0
-                    self.commitLiveSegment()
-                    self.restartRecognition()
-                }
+                self.commitLiveSegment()
+                self.restartRecognition()
             }
         }
     }
@@ -500,10 +471,10 @@ final class SpeechRecognizer: ObservableObject {
             // 確定直後の短時間に限定する(時間制限なしだと、ユーザーが同じ言葉を
             // 繰り返した発話まで削ってしまう)。累積型ストリームが続く間は窓を延長する。
             if !lastCommitted.isEmpty,
-               Date().timeIntervalSince(lastCommittedAt) < 1.0,
+               let previous = lastCommittedAt, previous.duration(to: .now) < .seconds(1),
                segment.hasPrefix(lastCommitted) {
                 segment = String(segment.dropFirst(lastCommitted.count))
-                lastCommittedAt = Date()
+                lastCommittedAt = .now
             }
 
             // OS による発話確定(タスク終端の isFinal、または発話単位の metadata 付き結果)
@@ -515,7 +486,7 @@ final class SpeechRecognizer: ObservableObject {
                 if !text.isEmpty {
                     committedText = Self.join(committedText, text)
                     lastCommitted = result.bestTranscription.formattedString
-                    lastCommittedAt = Date()
+                    lastCommittedAt = .now
                     restartsWithoutProgress = 0
                 }
                 liveSegment = ""
@@ -526,7 +497,7 @@ final class SpeechRecognizer: ObservableObject {
                 // (認識途中の書き換えを区切りと誤検知すると同じ文が二重に累積するため)。
                 // 区切りの検出は OS の確定通知と無音タイマーに任せる
                 if segment != liveSegment {
-                    lastPartialChangeAt = Date()
+                    lastPartialChangeAt = .now
                 }
                 liveSegment = segment
                 bestTranscript = Self.join(committedText, liveSegment)
@@ -558,7 +529,7 @@ final class SpeechRecognizer: ObservableObject {
                 // 声が入っているのに失敗する時だけ「進展なし」として数える。
                 // 無音中のタスクエラー(no speech detected 等)は正常なので数えず、
                 // カウンタを戻す(長い沈黙で録音が勝手に止まるのを防ぐ)
-                if Date().timeIntervalSince(lastVoiceAt) < 3.0 {
+                if lastVoiceAt.duration(to: .now) < .seconds(3) {
                     restartsWithoutProgress += 1
                 } else {
                     restartsWithoutProgress = 0
@@ -604,21 +575,15 @@ final class SpeechRecognizer: ObservableObject {
         continuation.resume(returning: text)
     }
 
-    private func updateLevel(_ rms: Float) {
-        guard isRunning else { return }
-        let norm = SpeechInputTap.normalizedLevel(rms)
-        level = level * 0.6 + norm * 0.4
-        if norm > SpeechInputTap.voiceThreshold {
-            lastVoiceAt = Date()
-        }
-    }
-
     private func startAutoStopTimer(_ after: TimeInterval?) {
         guard let after, after > 0 else { return }
+        let id = recordingID
         autoStopTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning else { return }
-                if !self.bestTranscript.isEmpty, Date().timeIntervalSince(self.lastVoiceAt) > after {
+                guard let self, self.isRunning, self.recordingID == id else { return }
+                if RecordingTiming.shouldStop(
+                    hasText: !self.bestTranscript.isEmpty, after: after, lastVoice: self.lastVoiceAt
+                ) {
                     self.autoStopTimer?.invalidate()
                     self.autoStopTimer = nil
                     self.onAutoStop?(.silence)

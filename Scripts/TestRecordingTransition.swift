@@ -52,7 +52,35 @@ enum TestRecordingTransition {
     static func main() async { await runChecks() }
     #endif
 
+    private static func checkTiming() {
+        let now = ContinuousClock.now
+        for milliseconds in [1500, 2000, 3000] {
+            let after = Double(milliseconds) / 1000
+            let voice = now - .milliseconds(milliseconds)
+            precondition(!RecordingTiming.shouldStop(hasText: true, after: after, lastVoice: voice, now: now))
+            let later = now + .milliseconds(1)
+            precondition(RecordingTiming.shouldStop(hasText: true, after: after, lastVoice: voice, now: later))
+            precondition(!RecordingTiming.shouldStop(hasText: false, after: after, lastVoice: voice, now: later))
+        }
+
+        func action(_ live: Bool, quiet: Int, unchanged: Int, age: Int) -> RecordingTiming.Action {
+            RecordingTiming.action(
+                hasLiveSegment: live, lastVoice: now - .milliseconds(quiet),
+                lastChange: now - .milliseconds(unchanged), taskStart: now - .milliseconds(age), now: now
+            )
+        }
+        precondition(action(true, quiet: 1600, unchanged: 2000, age: 5000) == .keepListening)
+        precondition(action(true, quiet: 2000, unchanged: 1600, age: 5000) == .keepListening)
+        precondition(action(true, quiet: 1601, unchanged: 1601, age: 5000) == .restart)
+        precondition(action(false, quiet: 999, unchanged: 6001, age: 7000) == .restart)
+        precondition(action(false, quiet: 1000, unchanged: 7000, age: 60000) == .keepListening)
+        precondition(action(true, quiet: 800, unchanged: 10, age: 45001) == .keepListening)
+        precondition(action(true, quiet: 801, unchanged: 10, age: 45001) == .rotate)
+        precondition(action(true, quiet: 10, unchanged: 10, age: 55001) == .rotate)
+    }
+
     private static func runChecks() async {
+        checkTiming()
         let transition = RecordingTransition()
         var values: [String] = []
         func start(_ reply: Reply) {

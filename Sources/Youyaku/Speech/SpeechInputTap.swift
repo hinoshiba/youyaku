@@ -14,9 +14,23 @@ final class SpeechInputTap: @unchecked Sendable {
     private let lock = NSLock()
     private var request: (any SpeechBufferReceiver)?
 
-    init(_ request: any SpeechBufferReceiver) {
+    // Audio delivery can outpace the main actor. Keep the filter and voice
+    // time here so a delayed meter repaint cannot extend a recording.
+    private var level: CGFloat
+    private var lastVoice: ContinuousClock.Instant
+    private var levelPending = false
+
+    init(
+        _ request: any SpeechBufferReceiver,
+        level: CGFloat = 0,
+        lastVoiceAt: ContinuousClock.Instant = .now
+    ) {
         self.request = request
+        self.level = level
+        lastVoice = lastVoiceAt
     }
+
+    var lastVoiceAt: ContinuousClock.Instant { lock.withLock { lastVoice } }
 
     func rotate(to next: any SpeechBufferReceiver) {
         lock.withLock {
@@ -24,16 +38,40 @@ final class SpeechInputTap: @unchecked Sendable {
         }
     }
 
-    func invalidate() {
-        lock.withLock { request = nil }
+    @discardableResult
+    func invalidate() -> ContinuousClock.Instant {
+        lock.withLock {
+            request = nil
+            levelPending = false
+            return lastVoice
+        }
     }
 
-    func append(_ buffer: AVAudioPCMBuffer) -> Float? {
-        // Don't hold the lock across the Speech framework call. An in-flight
-        // callback keeps only the request it acquired from this tap.
-        guard let current = lock.withLock({ request }) else { return nil }
+    /// Always feed an active request. Return true only for the callback
+    /// responsible for scheduling the next meter update.
+    func append(_ buffer: AVAudioPCMBuffer, at now: ContinuousClock.Instant = .now) -> Bool {
+        guard let current = lock.withLock({ request }) else { return false }
         current.append(buffer)
-        return Self.rms(buffer)
+        let normalized = Self.normalizedLevel(Self.rms(buffer))
+        // Never hold the lock across Speech, the RMS reduction or UI work.
+        return lock.withLock {
+            guard request != nil else { return false }
+            if normalized > Self.voiceThreshold { lastVoice = max(lastVoice, now) }
+            let next = level * 0.6 + normalized * 0.4
+            guard level != next else { return false }
+            level = next
+            guard !levelPending else { return false }
+            levelPending = true
+            return true
+        }
+    }
+
+    func takeLevel() -> CGFloat? {
+        lock.withLock {
+            guard levelPending else { return nil }
+            levelPending = false
+            return level
+        }
     }
 
     static let voiceThreshold: CGFloat = 0.3
