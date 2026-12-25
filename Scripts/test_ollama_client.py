@@ -1,6 +1,7 @@
 """Test the macOS client on disposable loopback ports using synthetic requests."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import gzip
 import json
 from pathlib import Path
 import subprocess
@@ -83,9 +84,20 @@ class Fixture(BaseHTTPRequestHandler):
             body = b"  \r\n" + body.rstrip(b"\n").replace(b"\n", b"\r\n\t \n")
         elif base == "trailing":
             body += b'{"error":"after completion"}\n'
+        if base == "exact" and action in ("version", "tags"):
+            body = body.ljust(64 * 1024 if action == "version" else 16 * 1024 * 1024)
+        elif base.startswith("oversize-") and base.endswith("-" + action):
+            # Whitespace keeps the entire response valid JSON past the limit.
+            limit = 64 * 1024 if action == "version" else 16 * 1024 * 1024
+            body = body.ljust(limit + 1)
+            if "compressed" in base:
+                headers["Content-Encoding"] = "gzip"
+                body = gzip.compress(body, compresslevel=1)
+        elif base == "delete-empty" and action == "delete":
+            status, body = 204, b""
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        if base != "unknown-length":
+        if base != "unknown-length" and not base.startswith("oversize-unknown-"):
             self.send_header("Content-Length", str(len(body)))
         self.send_header("Set-Cookie", "fixture=example; Path=/")
         self.send_header("Cache-Control", "max-age=3600")
@@ -114,7 +126,7 @@ def exercise(binary):
         server.resume = threading.Event()
         server.gates = {
             key: (threading.Event(), threading.Event())
-            for key in ("version-late", "tags-late", "delete-late", "pull-late")
+            for key in ("version-late", "tags-late", "delete-late", "pull-late", "tags-cancel")
         }
         other.gates = {}
         for target in (server, other):

@@ -174,6 +174,36 @@ enum TestOllamaClient {
         await client.refresh()
         check(client.installed.isEmpty, "unreadable list on new server")
 
+        settings.value.ollamaHost = base + "/exact"
+        await client.refresh()
+        check(client.status == .running(version: "fixture"), "version at limit")
+        check(client.installed.map(\.name) == ["fixture"], "tags at limit")
+        for kind in ["declared", "unknown", "compressed"] {
+            let path = base + "/oversize-" + kind
+            settings.value.ollamaHost = path + "-version"
+            await client.refresh()
+            check(!client.status.isRunning && client.installed.isEmpty, "oversized version " + kind)
+            settings.value.ollamaHost = path + "-tags"
+            await client.refresh()
+            check(client.status.isRunning && client.installed.isEmpty, "oversized tags " + kind)
+        }
+
+        settings.value.ollamaHost = base + "/tags-cancel"
+        let cancelledList = Task { await client.refreshModels() }
+        await signal("tags-cancel", "wait")
+        cancelledList.cancel()
+        await cancelledList.value
+        await signal("tags-cancel", "release")
+        check(client.installed.isEmpty, "cancelled list")
+        await client.refreshModels()
+        check(client.installed.map(\.name) == ["fixture"], "retry after cancelled list")
+
+        settings.value.ollamaHost = base + "/delete-empty"
+        await client.refresh()
+        guard let emptyDelete = client.installed.first else { return false }
+        await client.delete(emptyDelete)
+        check(client.lastError == nil, "empty delete response")
+
         settings.value.ollamaHost = base + "/version-late"
         let oldRefresh = Task { await client.refresh() }
         await signal("version-late", "wait")
