@@ -73,7 +73,7 @@ jobs:
       # fetch-vendor.sh はタグ + SHA-256 でピン留めしているため、スクリプトの
       # ハッシュをキーにすればバージョン更新時にキャッシュも自動で切り替わる。
       - name: 推論エンジンをキャッシュ(llama.xcframework)
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: Vendor/build-apple
           key: llama-vendor-${{ hashFiles('Scripts/fetch-vendor.sh') }}
@@ -82,7 +82,7 @@ jobs:
         run: ./Scripts/fetch-vendor.sh --llama-only
 
       - name: モデルをキャッシュ
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/youyaku-eval/models/${{ matrix.model }}
           key: gguf-${{ matrix.model }}-${{ hashFiles('Scripts/eval/models.json', 'Scripts/eval/fetch-models.sh') }}
