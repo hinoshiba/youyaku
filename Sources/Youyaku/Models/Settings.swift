@@ -252,48 +252,96 @@ struct AppSettings: Codable {
 
 // MARK: - ストア
 
+/// Never treat an inaccessible file as a new profile. Only a missing file or a
+/// successfully preserved, undecodable file allows starting from an empty value.
+struct LocalJSONFile {
+    let url: URL
+
+    func load<Value: Decodable>(_ type: Value.Type) throws -> Value? {
+        do {
+            // Ask only for the file type. A missing parent differs from an inaccessible one.
+            let current = URL(fileURLWithPath: url.path)
+            guard try current.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw CocoaError(.fileReadUnknown)
+            }
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
+        let data = try Data(contentsOf: url)
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+            let backup = url.appendingPathExtension("corrupt-\(stamp)-\(UUID().uuidString)")
+            #if os(macOS)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            #endif
+            try FileManager.default.moveItem(at: url, to: backup)
+            return nil
+        }
+    }
+
+    func write(_ data: Data) throws {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        #if os(macOS)
+        // Keep drafts private from the first byte, including before the atomic rename.
+        let temporary = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
+        let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { _ = unlink(temporary.path) }
+        try handle.write(contentsOf: data)
+        try handle.close()
+        guard rename(temporary.path, url.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        #else
+        try data.write(to: url, options: SettingsStore.writeOptions)
+        #endif
+    }
+}
+
 @MainActor
 final class SettingsStore: ObservableObject {
+    enum StorageIssue {
+        case unreadable, unsaved
+
+        var message: String {
+            switch self {
+            case .unreadable:
+                return tr("保存済みの設定を読み込めません。この間の変更は保存されません。アプリを開き直してください。",
+                          "Saved settings are unavailable. Changes are temporary. Reopen the app to reload your settings.")
+            case .unsaved:
+                return tr("設定を保存できませんでした。", "Could not save your settings.")
+            }
+        }
+    }
+
+    @Published private(set) var storageIssue: StorageIssue?
     @Published var value: AppSettings {
         didSet {
             L10n.current = value.uiLanguage
-            scheduleSave()
+            if storageIssue != .unreadable { scheduleSave() }
         }
     }
 
     private var saveWork: DispatchWorkItem?
+    private let file: LocalJSONFile
 
     nonisolated static var directory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("Youyaku", isDirectory: true)
     }
 
-    private static var fileURL: URL { directory.appendingPathComponent("settings.json") }
-
-    init() {
-        try? FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
-        if let data = try? Data(contentsOf: Self.fileURL) {
-            if let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
-                value = decoded
-            } else {
-                // 破損したファイルを黙って上書きせず、退避してから初期化する
-                // (ユーザーが前提プリセット等を手動復旧できる余地を残す)
-                Self.quarantineCorruptFile(Self.fileURL)
-                value = AppSettings()
-            }
-        } else {
+    init(directory: URL = SettingsStore.directory) {
+        file = LocalJSONFile(url: directory.appendingPathComponent("settings.json"))
+        do {
+            value = try file.load(AppSettings.self) ?? AppSettings()
+        } catch {
             value = AppSettings()
+            storageIssue = .unreadable
         }
         L10n.current = value.uiLanguage
-    }
-
-    /// 読み込めなくなった JSON を <name>.corrupt-<日時> に退避する
-    nonisolated static func quarantineCorruptFile(_ url: URL) {
-        let stamp = ISO8601DateFormatter().string(from: Date())
-            .replacingOccurrences(of: ":", with: "-")
-        let dest = url.appendingPathExtension("corrupt-\(stamp)")
-        try? FileManager.default.moveItem(at: url, to: dest)
-        NSLog("Youyaku: could not decode \(url.lastPathComponent); moved to \(dest.lastPathComponent)")
     }
 
     private func scheduleSave() {
@@ -304,15 +352,17 @@ final class SettingsStore: ObservableObject {
     }
 
     func saveNow() {
+        saveWork?.cancel()
+        saveWork = nil
+        // Startup and termination can both request a save without a user edit.
+        guard storageIssue != .unreadable else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(value) {
-            do {
-                try data.write(to: Self.fileURL, options: Self.writeOptions)
-                Self.restrictPermissions(Self.fileURL)
-            } catch {
-                NSLog("Youyaku: failed to save settings.json: \(error.localizedDescription)")
-            }
+        do {
+            try file.write(encoder.encode(value))
+            if storageIssue != nil { storageIssue = nil }
+        } catch {
+            storageIssue = .unsaved
         }
     }
 

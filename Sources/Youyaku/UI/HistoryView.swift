@@ -15,15 +15,7 @@ struct HistoryView: View {
     private enum PendingDelete {
         case single(HistoryEntry)
         case selected(Set<UUID>)
-        case all
-
-        var count: Int {
-            switch self {
-            case .single: return 1
-            case .selected(let ids): return ids.count
-            case .all: return 0   // 件数は呼び出し側で補完
-            }
-        }
+        case all(Set<UUID>)
     }
 
     // 表示が切り詰められる可能性があるか(行数指定の lineLimit に合わせ、
@@ -64,6 +56,10 @@ struct HistoryView: View {
             .padding(.horizontal, 24)
             .padding(.vertical, 16)
 
+            if let issue = app.history.storageIssue, !app.history.entries.isEmpty {
+                StorageWarning(message: issue.message, retry: app.history.retry, deleting: issue.isDeletion)
+                    .padding(.bottom, 12)
+            }
             if list.isEmpty {
                 emptyState
             } else {
@@ -129,7 +125,7 @@ struct HistoryView: View {
             }
 
             Button(role: .destructive) {
-                pendingDelete = .all
+                pendingDelete = .all(Set(app.history.entries.map(\.id)))
             } label: {
                 Label(tr("すべて削除", "Delete All"), systemImage: "trash")
                     .font(.system(size: 12))
@@ -137,7 +133,19 @@ struct HistoryView: View {
         }
     }
 
+    @ViewBuilder
     private var emptyState: some View {
+        if let issue = app.history.storageIssue, app.history.entries.isEmpty {
+            StorageWarning(message: issue.message, retry: app.history.retry, deleting: issue.isDeletion)
+                .frame(maxWidth: 420)
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            noResults
+        }
+    }
+
+    private var noResults: some View {
         VStack(spacing: 10) {
             Spacer()
             Image(systemName: "clock.arrow.circlepath")
@@ -298,11 +306,8 @@ struct HistoryView: View {
         switch pending {
         case .single(let entry):
             app.history.delete(entry)
-        case .selected(let ids):
+        case .selected(let ids), .all(let ids):
             app.history.delete(ids: ids)
-            exitSelectionMode()
-        case .all:
-            app.history.clear()
             exitSelectionMode()
         }
     }
@@ -329,12 +334,9 @@ struct HistoryView: View {
         case .single:
             return tr("この履歴を削除します。この操作は取り消せません。",
                       "This entry will be deleted. This cannot be undone.")
-        case .selected(let ids):
+        case .selected(let ids), .all(let ids):
             return tr("\(ids.count) 件の履歴が削除されます。この操作は取り消せません。",
                       "This will delete \(ids.count) entries. This cannot be undone.")
-        case .all:
-            return tr("\(app.history.entries.count) 件の履歴が削除されます。この操作は取り消せません。",
-                      "This will delete \(app.history.entries.count) entries. This cannot be undone.")
         }
     }
 }
