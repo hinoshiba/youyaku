@@ -1,6 +1,55 @@
 import Foundation
 import AppKit
 
+// The host may be local or a server the user configured explicitly. API
+// requests, including a transcript or a model deletion, stay on that origin.
+struct OllamaOrigin: Equatable {
+    private let scheme: String
+    private let host: String
+    private let port: Int
+
+    init?(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        guard (1...65535).contains(port) else { return nil }
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+    }
+}
+
+private final class OllamaTransport: NSObject, URLSessionTaskDelegate {
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        return URLSession(configuration: config, delegate: OllamaTransport(), delegateQueue: nil)
+    }()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        guard let original = task.originalRequest, let source = original.url,
+              let origin = OllamaOrigin(source), let target = request.url,
+              OllamaOrigin(target) == origin,
+              request.httpMethod == original.httpMethod,
+              target.user == source.user, target.password == source.password else { return nil }
+        return request
+    }
+
+    static func data(for request: URLRequest) async throws -> Data {
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        return data
+    }
+}
+
 struct InstalledModel: Identifiable, Hashable {
     var name: String
     var size: Int64
@@ -50,17 +99,21 @@ final class OllamaClient: ObservableObject {
         self.settings = settings
     }
 
-    private var host: URL {
-        URL(string: settings.value.ollamaHost) ?? URL(string: "http://127.0.0.1:11434")!
+    private func endpoint(_ action: String) throws -> URL {
+        let configured = settings.value.ollamaHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: configured), OllamaOrigin(url) != nil else {
+            throw YouyakuError(tr("Ollama ホストの URL を確認してください", "Check the Ollama host URL"))
+        }
+        return url.appendingPathComponent("api").appendingPathComponent(action)
     }
 
     // MARK: - 状態検出
 
     func refresh() async {
         do {
-            var req = URLRequest(url: host.appendingPathComponent("api/version"))
+            var req = URLRequest(url: try endpoint("version"))
             req.timeoutInterval = 3
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let data = try await OllamaTransport.data(for: req)
             let version = (try? JSONDecoder().decode(VersionResponse.self, from: data))?.version ?? "?"
             status = .running(version: version)
             lastError = nil
@@ -73,9 +126,9 @@ final class OllamaClient: ObservableObject {
 
     func refreshModels() async {
         do {
-            var req = URLRequest(url: host.appendingPathComponent("api/tags"))
+            var req = URLRequest(url: try endpoint("tags"))
             req.timeoutInterval = 5
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let data = try await OllamaTransport.data(for: req)
             let tags = try JSONDecoder().decode(TagsResponse.self, from: data)
             installed = tags.models.map {
                 InstalledModel(
@@ -141,16 +194,18 @@ final class OllamaClient: ObservableObject {
         let generation = UUID()
         pullGenerations[name] = generation
 
+        let url = Result { try endpoint("pull") }
         pullTasks[name] = Task { [weak self] in
             guard let self else { return }
             do {
-                var req = URLRequest(url: self.host.appendingPathComponent("api/pull"))
+                try Task.checkCancellation()
+                var req = URLRequest(url: try url.get())
                 req.httpMethod = "POST"
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 req.timeoutInterval = 3600
                 req.httpBody = try JSONEncoder().encode(PullRequest(model: name, stream: true))
 
-                let (bytes, response) = try await URLSession.shared.bytes(for: req)
+                let (bytes, response) = try await OllamaTransport.session.bytes(for: req)
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                     throw YouyakuError(tr("モデルの取得を開始できませんでした", "Could not start downloading the model"))
                 }
@@ -195,12 +250,12 @@ final class OllamaClient: ObservableObject {
 
     func delete(_ name: String) async {
         do {
-            var req = URLRequest(url: host.appendingPathComponent("api/delete"))
+            var req = URLRequest(url: try endpoint("delete"))
             req.httpMethod = "DELETE"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             // 旧 API は "name"、新 API は "model" を受け取るため両方送る
             req.httpBody = try JSONSerialization.data(withJSONObject: ["name": name, "model": name])
-            _ = try await URLSession.shared.data(for: req)
+            _ = try await OllamaTransport.data(for: req)
             await refreshModels()
         } catch {
             lastError = tr("\(name) の削除に失敗: \(error.localizedDescription)", "Failed to delete \(name): \(error.localizedDescription)")
@@ -210,11 +265,12 @@ final class OllamaClient: ObservableObject {
     // MARK: - チャット(ストリーミング)
 
     func chatStream(model: String, system: String, prompt: String, temperature: Double) -> AsyncThrowingStream<String, Error> {
-        let host = self.host
+        let url = Result { try endpoint("chat") }
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    var req = URLRequest(url: host.appendingPathComponent("api/chat"))
+                    try Task.checkCancellation()
+                    var req = URLRequest(url: try url.get())
                     req.httpMethod = "POST"
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     req.timeoutInterval = 600
@@ -231,7 +287,7 @@ final class OllamaClient: ObservableObject {
                         keep_alive: "10m"
                     ))
 
-                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
+                    let (bytes, response) = try await OllamaTransport.session.bytes(for: req)
                     let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                     if code != 200 {
                         var body = ""
