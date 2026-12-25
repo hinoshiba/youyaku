@@ -231,9 +231,19 @@ final class LlamaEngine: @unchecked Sendable {
             let token = llama_sampler_sample(chain, ctx, -1)
             if llama_vocab_is_eog(vocab, token) { break }
 
-            let len = llama_token_to_piece(vocab, token, &pieceBuf, Int32(pieceBuf.count), 0, true)
+            var len = llama_token_to_piece(vocab, token, &pieceBuf, Int32(pieceBuf.count), 0, true)
+            // llama.cpp は領域不足なら必要なバイト数の負値を返す。
+            // 同じトークンを取り直し、以後は広げた領域を再利用する。
+            // モデルの指定値で際限なく確保せず、欠落した文章も確定しない。
+            if len < 0, len >= -65_536, -Int(len) > pieceBuf.count {
+                pieceBuf = [CChar](repeating: 0, count: -Int(len))
+                len = llama_token_to_piece(vocab, token, &pieceBuf, Int32(pieceBuf.count), 0, true)
+            }
+            guard len >= 0, Int(len) <= pieceBuf.count else {
+                throw YouyakuError(tr("生成したトークンをテキストに変換できませんでした", "Failed to convert a generated token to text."))
+            }
             if len > 0 {
-                pendingBytes.append(contentsOf: pieceBuf[0..<Int(len)].map { UInt8(bitPattern: $0) })
+                pieceBuf.withUnsafeBytes { pendingBytes.append(contentsOf: $0.prefix(Int(len))) }
                 // マルチバイト文字がトークン境界で分割されるため、完全な UTF-8 部分だけ出す
                 let valid = Self.validUTF8PrefixLength(pendingBytes)
                 if valid > 0 {
