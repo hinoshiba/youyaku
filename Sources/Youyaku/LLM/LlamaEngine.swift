@@ -25,7 +25,9 @@ final class LlamaEngine: @unchecked Sendable {
     private let queue = DispatchQueue(label: "youyaku.llama.engine", qos: .userInitiated)
     private var model: OpaquePointer?
     private var loadedPath: String?
-    private var lastUsed = Date.distantPast
+    private var loadedFile: URLResourceValues?
+    private var idleDeadline: ContinuousClock.Instant?
+    private var idleTask: Task<Void, Never>?
 
     // アプリ終了時に立てる全体フラグ。生成ループはトークンごとにこれも確認するため、
     // unloadSync() の queue.sync が生成完了まで(数十秒)ブロックすることがない
@@ -35,12 +37,6 @@ final class LlamaEngine: @unchecked Sendable {
         // ログを抑制(モデル読み込み失敗などは戻り値で検知する)
         llama_log_set({ _, _, _ in }, nil)
         llama_backend_init()
-
-        // 15 分使われなければモデルをメモリから解放する
-        let timer = Timer(timeInterval: 300, repeats: true) { [weak self] _ in
-            self?.queue.async { self?.unloadIfIdle() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
     }
 
     // MARK: - Public
@@ -77,48 +73,63 @@ final class LlamaEngine: @unchecked Sendable {
     }
 
     func unload() {
-        queue.async {
-            if let model = self.model {
-                llama_model_free(model)
-                self.model = nil
-                self.loadedPath = nil
-            }
-        }
+        queue.async { self.releaseModel() }
     }
 
     // プロセス終了前に必ず呼ぶ。モデルを載せたまま exit すると
     // ggml-metal の残留リソースアサーションでクラッシュする
     func unloadSync() {
-        // 生成中でも次のトークン境界でループを抜けさせる(終了のハング防止)
         terminating.set()
-        queue.sync {
-            if let model = self.model {
-                llama_model_free(model)
-                self.model = nil
-                self.loadedPath = nil
-            }
-        }
+        queue.sync { releaseModel() }
     }
 
     // MARK: - Core(すべて queue 上で実行)
 
-    private func unloadIfIdle() {
-        guard let model, Date().timeIntervalSince(lastUsed) > 900 else { return }
-        llama_model_free(model)
-        self.model = nil
-        self.loadedPath = nil
+    private func releaseModel() {
+        idleTask?.cancel()
+        idleTask = nil
+        idleDeadline = nil
+        if let model { llama_model_free(model) }
+        model = nil
+        loadedPath = nil
+        loadedFile = nil
+    }
+
+    /// 最後の生成が終わってから15分間だけ待つ。前の待機処理がすでに
+    /// queue に入っていても、期限が更新されていれば新しいモデルを解放しない。
+    private func scheduleIdleRelease() {
+        idleTask?.cancel()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(900))
+        idleDeadline = deadline
+        idleTask = Task.detached(priority: .utility) { [weak self] in
+            do { try await ContinuousClock().sleep(until: deadline) }
+            catch { return }
+            self?.queue.async { [weak self] in
+                guard let self, self.idleDeadline == deadline else { return }
+                self.releaseModel()
+            }
+        }
+    }
+
+    private func fileInfo(at path: String) -> URLResourceValues? {
+        // URL のキャッシュを持ち越さず、リンク先の現在のファイルを調べる。
+        let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        let values = try? file.resourceValues(forKeys: [
+            .isRegularFileKey, .fileResourceIdentifierKey, .generationIdentifierKey, .fileSizeKey
+        ])
+        return values?.isRegularFile == true ? values : nil
     }
 
     private func ensureModel(at path: String) throws -> OpaquePointer {
-        if let model, loadedPath == path {
+        let current = fileInfo(at: path)
+        if let model, loadedPath == path, let loadedFile, let current,
+           let id = loadedFile.fileResourceIdentifier, id.isEqual(current.fileResourceIdentifier),
+           let generation = loadedFile.generationIdentifier, generation.isEqual(current.generationIdentifier),
+           loadedFile.fileSize == current.fileSize {
             return model
         }
-        if let model {
-            llama_model_free(model)
-            self.model = nil
-            self.loadedPath = nil
-        }
-        guard FileManager.default.fileExists(atPath: path) else {
+        releaseModel()
+        guard let current else {
             throw YouyakuError(tr("モデルファイルが見つかりません: \(path)", "Model file not found: \(path)"))
         }
         var params = llama_model_default_params()
@@ -148,8 +159,19 @@ final class LlamaEngine: @unchecked Sendable {
         guard let loaded else {
             throw YouyakuError(tr("モデルの読み込みに失敗しました。ファイルが壊れている可能性があります。", "Failed to load the model. The file may be corrupted."))
         }
+        // 読み込み中にファイルが交換された場合も古い内容を使わない。
+        // 識別情報のないボリュームでは今回だけ使い、次回は再度読み込む。
+        guard let after = fileInfo(at: path),
+              current.fileSize == after.fileSize,
+              current.fileResourceIdentifier?.isEqual(after.fileResourceIdentifier) != false,
+              current.generationIdentifier?.isEqual(after.generationIdentifier) != false else {
+            llama_model_free(loaded)
+            throw YouyakuError(tr("読み込み中にモデルが変更されました。もう一度お試しください。",
+                                  "The model changed while loading. Try again."))
+        }
         model = loaded
         loadedPath = path
+        loadedFile = after
         return loaded
     }
 
@@ -162,8 +184,11 @@ final class LlamaEngine: @unchecked Sendable {
         isCancelled: () -> Bool,
         emit: (String) -> Void
     ) throws {
-        lastUsed = Date()
+        // キュー待ちの間に中止された入力で使用中のモデルを入れ替えない。
+        guard !isCancelled() else { throw CancellationError() }
         let model = try ensureModel(at: modelPath)
+        defer { scheduleIdleRelease() }
+        guard !isCancelled() else { throw CancellationError() }
         guard let vocab = llama_model_get_vocab(model) else {
             throw YouyakuError(tr("モデルの語彙を取得できません", "Could not read the model vocabulary"))
         }
@@ -171,6 +196,7 @@ final class LlamaEngine: @unchecked Sendable {
         let prompt = buildPrompt(model: model, system: system, user: user)
 
         // トークナイズ
+        guard !isCancelled() else { throw CancellationError() }
         let promptBytes = Array(prompt.utf8)
         var tokens = [llama_token](repeating: 0, count: promptBytes.count + 16)
         let nTokens = prompt.withCString { cstr in
@@ -187,6 +213,7 @@ final class LlamaEngine: @unchecked Sendable {
         }
 
         // コンテキスト(生成ごとに作成・破棄)
+        guard !isCancelled() else { throw CancellationError() }
         var cparams = llama_context_default_params()
         cparams.n_ctx = nCtx
         cparams.n_batch = UInt32(max(1024, Int(nTokens) + 16))
@@ -210,6 +237,7 @@ final class LlamaEngine: @unchecked Sendable {
         }
 
         // プロンプト評価
+        guard !isCancelled() else { throw CancellationError() }
         let promptOK = tokens.withUnsafeMutableBufferPointer { buf -> Bool in
             let batch = llama_batch_get_one(buf.baseAddress, Int32(buf.count))
             return llama_decode(ctx, batch) == 0
@@ -226,7 +254,7 @@ final class LlamaEngine: @unchecked Sendable {
         let tokenBudget = min(maxTokens, Int(nCtx) - Int(nTokens) - 1)
 
         while generated < tokenBudget {
-            if isCancelled() { break }
+            guard !isCancelled() else { throw CancellationError() }
 
             let token = llama_sampler_sample(chain, ctx, -1)
             if llama_vocab_is_eog(vocab, token) { break }
@@ -252,6 +280,7 @@ final class LlamaEngine: @unchecked Sendable {
                 }
             }
 
+            guard !isCancelled() else { throw CancellationError() }
             let decodeOK = current.withUnsafeMutableBufferPointer { buf -> Bool in
                 buf[0] = token
                 let batch = llama_batch_get_one(buf.baseAddress, 1)
@@ -266,7 +295,6 @@ final class LlamaEngine: @unchecked Sendable {
         if !pendingBytes.isEmpty {
             emit(String(decoding: pendingBytes, as: UTF8.self))
         }
-        lastUsed = Date()
     }
 
     // モデル内蔵のチャットテンプレートを適用。失敗時は段階的にフォールバック
