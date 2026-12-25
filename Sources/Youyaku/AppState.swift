@@ -138,6 +138,7 @@ final class AppState: ObservableObject {
 
     func startRecording() {
         guard phase == .idle else { return }
+        Paster.delivery.cancelUnsentPaste()
         dismissWork?.cancel()
         statusMessage = nil
         transcript = ""
@@ -366,13 +367,28 @@ final class AppState: ObservableObject {
         let s = settings.value
         // 履歴は finishRecording(音声入力)と refine 成功時(変換結果)で保存済み
 
-        let result = Paster.deliver(refined, paste: s.autoPaste, keepInClipboard: s.keepInClipboard)
+        dismissWork?.cancel()
+        let autoPaste = s.autoPaste
+        Paster.delivery.deliver(refined, paste: autoPaste, keepInClipboard: s.keepInClipboard) {
+            // 送信待ち中の次の録音を妨げない。録音開始時に未送信の処理を取り消す。
+            phase = .idle
+            statusMessage = nil
+            hud.hideForPaste()
+        } completion: { [weak self] result in
+            self?.finishDelivery(result, autoPaste: autoPaste)
+        }
+    }
 
+    private func finishDelivery(_ result: DeliveryResult, autoPaste: Bool) {
+        if phase == .idle, result != .pasted {
+            phase = .result
+            hud.show()
+        }
         switch result {
         case .pasted:
             playSound("Bottle")
             dismiss()
-        case .copiedOnly where s.autoPaste:
+        case .copiedOnly where autoPaste:
             // 自動貼り付けを試みたがコピーのみになった(セキュア入力中・自アプリが最前面)。
             // 成功と誤認させないよう音を変え、案内を読める長さだけ表示してから閉じる
             playSound("Pop")
@@ -382,6 +398,9 @@ final class AppState: ObservableObject {
             // 自動貼り付けオフの設定では、コピーのみが期待どおりの動作
             playSound("Bottle")
             dismiss()
+        case .clipboardChanged, .copyFailed:
+            // コピー内容を保証できない時はこのまま再試行できるようにする。
+            statusMessage = result.message
         case .needsAccessibility:
             // 失敗が分かる音を鳴らし、案内を読める長さだけ表示してから閉じる
             playSound("Basso")
@@ -392,7 +411,11 @@ final class AppState: ObservableObject {
 
     func copyOnly() {
         guard phase == .result else { return }
-        _ = Paster.deliver(refined, paste: false, keepInClipboard: true)
+        dismissWork?.cancel()
+        guard Paster.delivery.copy(refined) else {
+            statusMessage = DeliveryResult.copyFailed.message
+            return
+        }
         statusMessage = tr("コピーしました", "Copied")
         dismissAfter(1.2)
     }
@@ -418,6 +441,7 @@ final class AppState: ObservableObject {
     }
 
     func dismiss() {
+        Paster.delivery.cancelUnsentPaste()
         dismissWork?.cancel()
         refineTask?.cancel()
         refineTask = nil

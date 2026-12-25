@@ -511,8 +511,7 @@ struct ModelsView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                     Button {
-                        _ = Paster.deliver("brew install ollama && brew services start ollama",
-                                           paste: false, keepInClipboard: true)
+                        guard Paster.delivery.copy("brew install ollama && brew services start ollama") else { return }
                         copiedBrew = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedBrew = false }
                     } label: {

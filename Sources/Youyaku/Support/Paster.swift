@@ -2,10 +2,12 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
-enum DeliveryResult {
+enum DeliveryResult: Equatable {
     case pasted
     case copiedOnly
     case needsAccessibility
+    case clipboardChanged
+    case copyFailed
 
     var message: String {
         switch self {
@@ -14,6 +16,11 @@ enum DeliveryResult {
         case .copiedOnly:
             return tr("クリップボードにコピーしました(自動貼り付けは行われませんでした)",
                       "Copied to clipboard (auto-paste was not performed)")
+        case .clipboardChanged:
+            return tr("クリップボードが変更されたため貼り付けを中止しました",
+                      "Paste canceled because the clipboard changed")
+        case .copyFailed:
+            return tr("コピーできませんでした。もう一度お試しください", "Copy failed. Please try again.")
         case .needsAccessibility:
             return tr("コピーしました(自動貼り付けにはアクセシビリティ権限が必要です)",
                       "Copied (auto-paste requires Accessibility permission)")
@@ -21,64 +28,130 @@ enum DeliveryResult {
     }
 }
 
+// 次の確定・手動コピーを受けたら、前の操作の予約は無効になる。
+// タイマー側には元のクリップボード内容や音声入力の文字列を持たせない。
 @MainActor
-enum Paster {
-    private static var restoreWork: DispatchWorkItem?
+final class PasteDelivery<Target: Equatable> {
+    typealias Schedule = (TimeInterval, @escaping @MainActor @Sendable () -> Void) -> Void
+    private let board: NSPasteboard
+    private let destination: () -> Target?
+    private let trusted: () -> Bool
+    private let sendPaste: () -> Bool
+    private let schedule: Schedule
 
-    static func deliver(_ text: String, paste: Bool, keepInClipboard: Bool) -> DeliveryResult {
-        let pasteboard = NSPasteboard.general
+    private struct Pending {
+        let count: Int
+        // nil は復元なし、空配列は貼り付け後に消去 (元が空または秘匿データ)。
+        let backup: [NSPasteboardItem]?
+        var sent = false
+    }
+    private var pending: Pending?
 
-        // 復元用バックアップ。画像・ファイル・リッチテキストも失わないよう全タイプを複製する
-        let backup: [NSPasteboardItem]? = keepInClipboard ? nil : backupItems(pasteboard)
+    init(board: NSPasteboard, destination: @escaping () -> Target?,
+         trusted: @escaping () -> Bool, sendPaste: @escaping () -> Bool,
+         schedule: @escaping Schedule = { delay, work in
+             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+         }) {
+        self.board = board
+        self.destination = destination
+        self.trusted = trusted
+        self.sendPaste = sendPaste
+        self.schedule = schedule
+    }
 
-        restoreWork?.cancel()
-        restoreWork = nil
+    @discardableResult
+    func copy(_ text: String) -> Bool {
+        pending = nil
+        let count = board.clearContents()
+        return board.setString(text, forType: .string) && board.changeCount == count
+    }
 
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        let ourChangeCount = pasteboard.changeCount
-
-        guard paste else { return .copiedOnly }
-
-        // 貼り付け先が Youyaku 自身(メインウィンドウから開始した場合)なら自動貼り付けしない
-        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier {
-            return .copiedOnly
+    func deliver(_ text: String, paste: Bool, keepInClipboard: Bool,
+                 willSchedule: () -> Void = {},
+                 completion: @escaping (DeliveryResult) -> Void) {
+        // コピーのみの場合は元のデータを展開しない。画像やファイルも含まれ得る。
+        guard paste, let target = destination() else {
+            completion(copy(text) ? .copiedOnly : .copyFailed)
+            return
         }
-        // セキュア入力中(パスワード欄など)は合成キーイベントが黙って破棄されるため、
-        // 成功と偽らずコピーのみにフォールバックする
-        if IsSecureEventInputEnabled() {
-            return .copiedOnly
+        guard trusted() else {
+            completion(copy(text) ? .needsAccessibility : .copyFailed)
+            return
         }
-        guard AXIsProcessTrusted() else { return .needsAccessibility }
 
-        // HUD は非アクティブ化パネルなので、最前面アプリにそのまま ⌘V が届く
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            sendCmdV()
-            if let backup {
-                let work = DispatchWorkItem {
-                    let pb = NSPasteboard.general
-                    // 貼り付け後にユーザーが別の内容をコピーしていたら上書きしない
-                    guard pb.changeCount == ourChangeCount else { return }
-                    pb.clearContents()
-                    pb.writeObjects(backup)
-                }
-                restoreWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+        let original = board.changeCount
+        let backup: [NSPasteboardItem]?
+        if keepInClipboard {
+            backup = nil
+        } else if let prior = pending, prior.count == original, let items = prior.backup {
+            // 復元待ちの間の連続確定では、直前の音声入力を復元しない。
+            backup = items
+        } else {
+            backup = Self.backupItems(board)
+        }
+        // 遅延提供されるデータの読み込み中にも所有者が交代し得る。
+        guard board.changeCount == original else {
+            completion(.clipboardChanged)
+            return
+        }
+        let count = board.clearContents()
+        pending = Pending(count: count, backup: backup)
+        guard board.setString(text, forType: .string), board.changeCount == count else {
+            restore(count)
+            completion(.copyFailed)
+            return
+        }
+
+        willSchedule()
+        schedule(0.08) { [weak self] in
+            guard let self, self.pending?.count == count, self.pending?.sent == false else { return }
+            // HUD の表示から送信までに、最前面アプリ・セキュア入力・権限・所有者が
+            // 変わった場合は送信しない。手動コピーへのフォールバックでは復元しない。
+            let sameTarget = self.destination() == target
+            let allowed = sameTarget && self.trusted()
+            guard self.board.changeCount == count else {
+                self.pending = nil
+                completion(.clipboardChanged)
+                return
             }
+            guard allowed, self.sendPaste() else {
+                self.pending = nil
+                completion(sameTarget && !allowed ? .needsAccessibility : .copiedOnly)
+                return
+            }
+            if self.pending?.backup != nil {
+                self.pending?.sent = true
+                self.schedule(2.5) { [weak self] in self?.restore(count) }
+            } else {
+                self.pending = nil
+            }
+            completion(.pasted)
         }
-        return .pasted
+    }
+
+    func cancelUnsentPaste() {
+        guard let pending, !pending.sent else { return }
+        restore(pending.count)
+    }
+
+    private func restore(_ count: Int) {
+        guard let current = pending, current.count == count else { return }
+        pending = nil
+        guard let backup = current.backup, board.changeCount == count else { return }
+        board.clearContents()
+        if !backup.isEmpty { board.writeObjects(backup) }
     }
 
     // パスワードマネージャ等が付ける「秘匿内容」マーカー(nspasteboard.org 規約)
-    private static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    private static var concealedType: NSPasteboard.PasteboardType { .init("org.nspasteboard.ConcealedType") }
 
     // クリップボードの全アイテム・全タイプを複製する(復元用)
-    private static func backupItems(_ pasteboard: NSPasteboard) -> [NSPasteboardItem]? {
-        guard let items = pasteboard.pasteboardItems, !items.isEmpty else { return nil }
+    private static func backupItems(_ pasteboard: NSPasteboard) -> [NSPasteboardItem] {
+        guard let items = pasteboard.pasteboardItems, !items.isEmpty else { return [] }
         // 秘匿マーカー付き(パスワードマネージャ由来)は復元しない。
         // 遅延復元でパスワードがクリップボードに蘇り、意図せず貼られる事故を防ぐ
         if items.contains(where: { $0.types.contains(concealedType) }) {
-            return nil
+            return []
         }
         var copies: [NSPasteboardItem] = []
         for item in items {
@@ -92,20 +165,38 @@ enum Paster {
                 copies.append(copy)
             }
         }
-        return copies.isEmpty ? nil : copies
+        return copies
     }
+}
 
-    private static func sendCmdV() {
-        guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
+@MainActor
+enum Paster {
+    static let delivery = PasteDelivery<NSRunningApplication>(
+        board: .general,
+        destination: {
+            guard let app = NSWorkspace.shared.frontmostApplication,
+                  app != NSRunningApplication.current, !app.isTerminated,
+                  app.bundleIdentifier != Bundle.main.bundleIdentifier,
+                  !IsSecureEventInputEnabled() else { return nil }
+            return app
+        },
+        trusted: { AXIsProcessTrusted() },
+        sendPaste: { sendCmdV() }
+    )
+
+    private static func sendCmdV() -> Bool {
+        guard let source = CGEventSource(stateID: .combinedSessionState) else { return false }
         // "v" のキーコードは配列依存(Dvorak 等では 9 ではない)。
         // 現在のレイアウトから解決し、失敗時のみ US 配列の 9 にフォールバックする
         let vKeyCode: CGKeyCode = keyCode(for: "v") ?? 9
         let down = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: true)
         let up = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: false)
-        down?.flags = .maskCommand
-        up?.flags = .maskCommand
-        down?.post(tap: .cgSessionEventTap)
-        up?.post(tap: .cgSessionEventTap)
+        guard let down, let up else { return false }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.post(tap: .cgSessionEventTap)
+        up.post(tap: .cgSessionEventTap)
+        return true
     }
 
     // 現在のキーボードレイアウトで指定の文字を入力するキーコードを全走査で探す

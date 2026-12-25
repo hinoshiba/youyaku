@@ -53,6 +53,10 @@ jobs:
             Sources/Youyaku/Support/{L10n,Theme}.swift Scripts/TestLocalStorage.swift \
             -o "$RUNNER_TEMP/test-local-storage"
           "$RUNNER_TEMP/test-local-storage"
+      - name: Test paste delivery without sending keyboard events
+        run: |
+          swiftc Sources/Youyaku/Support/{L10n,Paster}.swift Scripts/TestPasteDelivery.swift -o "$RUNNER_TEMP/test-paste"
+          "$RUNNER_TEMP/test-paste"
       - name: Test output cleanup without a model
         run: |
           swiftc Sources/Youyaku/LLM/Sanitizer.swift Scripts/TestSanitizer.swift -o "$RUNNER_TEMP/test-sanitizer"
