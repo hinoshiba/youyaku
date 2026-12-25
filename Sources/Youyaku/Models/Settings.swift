@@ -203,6 +203,20 @@ struct AppSettings: Codable {
         Self.speechLocales.first { $0.id == localeID }?.short ?? localeID
     }
 
+    // A completed request may still be displayed after a settings edit.
+    // Only confirm it automatically if it used the selected configuration.
+    func usesSameRefiner(as other: AppSettings) -> Bool {
+        guard refineMode == other.refineMode else { return false }
+        if refineMode == .raw { return true }
+        guard engine == other.engine, temperature == other.temperature,
+              (activePremise?.text ?? "").utf8.elementsEqual((other.activePremise?.text ?? "").utf8) else { return false }
+        switch engine {
+        case .builtin: return (builtinModelFile ?? "").utf8.elementsEqual((other.builtinModelFile ?? "").utf8)
+        case .ollama:
+            return model.utf8.elementsEqual(other.model.utf8) && ollamaHost.utf8.elementsEqual(other.ollamaHost.utf8)
+        }
+    }
+
     // UI 表示用のモデル名(HUD のチップ等)
     var activeModelLabel: String {
         switch engine {
