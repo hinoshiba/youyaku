@@ -27,6 +27,8 @@ jobs:
           done
       - name: Test vendor update policy
         run: python3 -B Scripts/test_update_vendor.py
+      - name: Test model downloads and retries on loopback
+        run: python3 -B Scripts/test_model_downloads.py
       - name: Test output cleanup without a model
         run: |
           swiftc Sources/Youyaku/LLM/Sanitizer.swift Scripts/TestSanitizer.swift -o "$RUNNER_TEMP/test-sanitizer"

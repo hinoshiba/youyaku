@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import os
 #if os(macOS)
 import AppKit
 #endif
@@ -27,7 +29,7 @@ struct ModelDownload {
 
 // GGUF モデルを Hugging Face 等から直接ダウンロード・管理する
 @MainActor
-final class ModelStore: NSObject, ObservableObject {
+final class ModelStore: ObservableObject {
     @Published private(set) var installed: [LocalModel] = []
     @Published private(set) var downloads: [String: ModelDownload] = [:]
     @Published var lastError: String?
@@ -36,56 +38,53 @@ final class ModelStore: NSObject, ObservableObject {
     var onInstalled: ((String) -> Void)?
 
     private var tasks: [String: URLSessionDownloadTask] = [:]
-    private var lastPublished: [String: Double] = [:]
+    private var pendingCancellations: [String: Int] = [:]
+    private let directory: URL
 
-    // デリゲート(nonisolated)と共有するメタ情報。MainActor プロパティを
-    // デリゲートから直接読めないため、ロック越しに受け渡す
-    private let metaLock = NSLock()
-    private nonisolated(unsafe) var expectedSizes: [String: Int64] = [:]
-
-    nonisolated static var directory: URL {
-        SettingsStore.directory.appendingPathComponent("Models", isDirectory: true)
-    }
-
-    // 中断したダウンロードの再開情報(URLSession の resumeData)を保存する場所。
-    // アプリ再起動後も「もう一度ダウンロード」で途中から再開できる
-    nonisolated static var partialsDirectory: URL {
+    private var partialsDirectory: URL {
         directory.appendingPathComponent(".partials", isDirectory: true)
     }
 
-    private lazy var session: URLSession = {
+    private let session: URLSession
+
+    private static func makeSession() -> URLSession {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 60 * 60 * 6
-        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
-    }()
+        return URLSession(configuration: config)
+    }
 
-    override init() {
-        super.init()
-        try? FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: Self.partialsDirectory, withIntermediateDirectories: true)
-        // モデルは再ダウンロード可能なデータのため、iCloud/デバイスバックアップから除外する
-        // (iOS Data Storage Guidelines。数GBのモデルで無料 iCloud 枠を圧迫しないため)
-        Self.excludeFromBackup(Self.directory)
+    init(directory: URL = SettingsStore.directory.appendingPathComponent("Models", isDirectory: true),
+         session: URLSession? = nil) {
+        self.directory = directory
+        self.session = session ?? Self.makeSession()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // モデルは再ダウンロードできるためバックアップの対象外にする。
+        Self.excludeFromBackup(directory)
+        #if os(macOS)
+        // 旧バージョンから引き継いだ一時ファイルもディレクトリ単位で保護する。
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: partialsDirectory.path)
+        #endif
         refresh()
     }
 
     func refresh() {
         let files = (try? FileManager.default.contentsOfDirectory(
-            at: Self.directory,
-            includingPropertiesForKeys: [.fileSizeKey]
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey]
         )) ?? []
         installed = files
             .filter { $0.pathExtension.lowercased() == "gguf" }
             .compactMap { url in
-                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-                return LocalModel(fileName: url.lastPathComponent, size: size, fileURL: url)
+                let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
+                guard info?.isDirectory != true else { return nil }
+                return LocalModel(fileName: url.lastPathComponent, size: Int64(info?.fileSize ?? 0), fileURL: url)
             }
             .sorted { $0.fileName < $1.fileName }
     }
 
     var freeDiskSpace: Int64 {
-        let attrs = try? FileManager.default.attributesOfFileSystem(forPath: Self.directory.path)
+        let attrs = try? FileManager.default.attributesOfFileSystem(forPath: directory.path)
         return (attrs?[.systemFreeSize] as? Int64) ?? 0
     }
 
@@ -114,53 +113,63 @@ final class ModelStore: NSObject, ObservableObject {
         }
         // サイズ不明(任意URL)の場合も最低 2GB の余裕を要求する
         let required = max(expectedBytes ?? 0, 1_000_000_000)
-        if freeDiskSpace < required + 1_000_000_000 {
+        if freeDiskSpace - 1_000_000_000 < required {
             lastError = tr("ディスクの空き容量が不足しています(必要: 約 \(Format.bytes(required)) + 余裕)", "Not enough free disk space (about \(Format.bytes(required)) needed, plus headroom)")
             return
         }
 
         lastError = nil
         downloads[fileName] = ModelDownload(totalBytes: expectedBytes ?? 0, receivedBytes: 0)
-        metaLock.lock()
-        expectedSizes[fileName] = expectedBytes ?? 0
-        metaLock.unlock()
-
-        // 前回中断分の再開情報があれば途中から再開する
-        let task: URLSessionDownloadTask
-        if let resumeData = Self.takeResumeData(for: fileName) {
-            task = session.downloadTask(withResumeData: resumeData)
-        } else {
-            var request = URLRequest(url: url)
-            request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-            task = session.downloadTask(with: request)
+        pendingCancellations[fileName] = nil
+        let task = makeTask(url: url, fileName: fileName)
+        // 再開時もタスクごとに保存先と予定サイズを固定する。
+        task.delegate = ModelTransfer(destination: directory.appendingPathComponent(fileName),
+                                      expectedBytes: expectedBytes ?? 0) { [weak self] task, event in
+            self?.receive(event, from: task, fileName: fileName)
         }
-        task.taskDescription = fileName
         tasks[fileName] = task
         task.resume()
     }
 
+    private func makeTask(url: URL, fileName: String) -> URLSessionDownloadTask {
+        // 同じファイル名でも別の配布元やリビジョンを指定できる。
+        // 既存の再開ファイルも URLSession が復元したリクエストを照合して使う。
+        if let data = takeResumeData(for: fileName) {
+            let candidate = session.downloadTask(withResumeData: data)
+            if candidate.originalRequest?.url?.absoluteString == url.absoluteString {
+                return candidate
+            }
+            candidate.cancel()
+        }
+        var request = URLRequest(url: url)
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        return session.downloadTask(with: request)
+    }
+
     func cancel(_ fileName: String) {
-        // 再開情報を残してキャンセルする(次回のダウンロードは途中から再開される)
-        tasks[fileName]?.cancel { data in
-            guard let data else { return }
-            Task { @MainActor [weak self] in
-                // キャンセル直後に同名の再ダウンロードが始まっていたら、
-                // 古い再開情報で新しいダウンロードを壊さない
-                guard self == nil || self?.tasks[fileName] == nil else { return }
-                Self.storeResumeData(data, for: fileName)
+        guard let task = tasks.removeValue(forKey: fileName) else { return }
+        downloads[fileName] = nil
+        let id = task.taskIdentifier
+        pendingCancellations[fileName] = id
+        task.cancel { [weak self] data in
+            Task { @MainActor in
+                // 再ダウンロードが既に終了した場合も、古い再開情報を戻さない。
+                guard let self, self.pendingCancellations[fileName] == id else { return }
+                self.pendingCancellations[fileName] = nil
+                if let data { self.storeResumeData(data, for: fileName) }
             }
         }
-        tasks[fileName] = nil
-        downloads[fileName] = nil
-        lastPublished[fileName] = nil
-        metaLock.lock()
-        expectedSizes[fileName] = nil
-        metaLock.unlock()
     }
 
     func delete(_ model: LocalModel) {
-        try? FileManager.default.removeItem(at: model.fileURL)
-        Self.removeResumeData(for: model.fileName)
+        // モデルを入れ替え中でも、削除後に古いコールバックで復活させない。
+        cancel(model.fileName)
+        // ディレクトリに置き換わっていても再帰削除しない。
+        if unlink(model.fileURL.path) != 0 && errno != ENOENT {
+            lastError = tr("モデルを削除できませんでした", "Could not delete the model")
+        }
+        pendingCancellations[model.fileName] = nil
+        removeResumeData(for: model.fileName)
         refresh()
     }
 
@@ -174,44 +183,69 @@ final class ModelStore: NSObject, ObservableObject {
 
     func revealInFinder() {
         #if os(macOS)
-        NSWorkspace.shared.activateFileViewerSelecting([Self.directory])
+        NSWorkspace.shared.activateFileViewerSelecting([directory])
         #endif
     }
 
     // MARK: - 完了処理(デリゲートから)
 
-    fileprivate func updateProgress(fileName: String, received: Int64, total: Int64) {
-        // キャンセル後に届いた遅延コールバックで行が復活しないよう、追跡中のみ反映
-        guard tasks[fileName] != nil else { return }
-
-        if total > 0 {
-            // 描画負荷を抑えるため 0.5% 刻みで発行
-            let fraction = Double(received) / Double(total)
-            if fraction - (lastPublished[fileName] ?? 0) < 0.005, fraction < 1.0 { return }
-            lastPublished[fileName] = fraction
-        } else {
-            // サイズ不明時は 16MB ごとに発行(受信バイト数を進捗代わりに表示)
-            if Double(received) - (lastPublished[fileName] ?? 0) < 16_000_000 { return }
-            lastPublished[fileName] = Double(received)
+    private func receive(_ event: ModelTransfer.Event, from task: URLSessionTask, fileName: String) {
+        // ファイル名が再利用されても、前のタスクは新しい状態やモデルを書き換えない。
+        guard tasks[fileName] === task else { return }
+        switch event {
+        case let .progress(value):
+            if value.receivedBytes >= (downloads[fileName]?.receivedBytes ?? 0) {
+                downloads[fileName] = value
+            }
+        case let .complete(outcome):
+            tasks[fileName] = nil
+            downloads[fileName] = nil
+            finish(outcome, fileName: fileName)
         }
-        downloads[fileName] = ModelDownload(totalBytes: total, receivedBytes: received)
     }
 
-    fileprivate func finish(fileName: String, error: String?) {
-        // すでにキャンセル済み(追跡外)なら、状態掃除だけして自動選択などは行わない
-        let wasTracked = tasks[fileName] != nil
-        downloads[fileName] = nil
-        tasks[fileName] = nil
-        lastPublished[fileName] = nil
-        metaLock.lock()
-        expectedSizes[fileName] = nil
-        metaLock.unlock()
-        if let error {
-            if wasTracked { lastError = error }
-        } else {
-            refresh()
-            if wasTracked { onInstalled?(fileName) }
+    private func finish(_ outcome: ModelTransfer.Outcome, fileName: String) {
+        switch outcome {
+        case let .ready(staged):
+            do {
+                // 同じボリューム内の rename で切り替え、失敗時は元のモデルを残す。
+                let dest = directory.appendingPathComponent(fileName)
+                guard rename(staged.path, dest.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                Self.excludeFromBackup(dest)
+                removeResumeData(for: fileName)
+                refresh()
+                onInstalled?(fileName)
+            } catch {
+                lastError = Self.saveError(error)
+            }
+        case let .failed(error):
+            var suffix = ""
+            if let data = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data,
+               storeResumeData(data, for: fileName) {
+                suffix = tr(" もう一度ダウンロードすると途中から再開します。", " Download again to resume from where it left off.")
+            }
+            lastError = tr("ダウンロードに失敗しました: \(error.localizedDescription)", "Download failed: \(error.localizedDescription)") + suffix
+        case let .invalidStatus(status):
+            lastError = Self.httpErrorMessage(status)
+        case let .wrongSize(expected, actual):
+            let identicalLabel = Format.bytes(expected) == Format.bytes(actual)
+            let expectedLabel = identicalLabel ? "\(expected) B" : Format.bytes(expected)
+            let actualLabel = identicalLabel ? "\(actual) B" : Format.bytes(actual)
+            lastError = tr(
+                "ダウンロードしたファイルのサイズが想定と一致しません(想定 \(expectedLabel) / 実際 \(actualLabel))。配布元でファイルが変更された可能性があります。",
+                "The downloaded file size does not match the expected size (expected \(expectedLabel), got \(actualLabel)). The file may have changed at the source."
+            )
+        case .invalidFormat:
+            lastError = tr("ダウンロードしたファイルが GGUF 形式ではありません(URL を確認してください)", "The downloaded file is not in GGUF format (please check the URL)")
+        case let .saveFailed(error):
+            lastError = Self.saveError(error)
         }
+    }
+
+    private static func saveError(_ error: Error) -> String {
+        tr("ファイルの保存に失敗しました: \(error.localizedDescription)", "Failed to save the file: \(error.localizedDescription)")
     }
 
     // MARK: - ユーティリティ
@@ -234,104 +268,38 @@ final class ModelStore: NSObject, ObservableObject {
 
     // MARK: - 再開情報(resumeData)の保存
 
-    private nonisolated static func resumeDataURL(for fileName: String) -> URL {
+    private func resumeDataURL(for fileName: String) -> URL {
         partialsDirectory.appendingPathComponent(fileName + ".resume")
     }
 
-    fileprivate nonisolated static func storeResumeData(_ data: Data, for fileName: String) {
-        try? FileManager.default.createDirectory(at: partialsDirectory, withIntermediateDirectories: true)
-        try? data.write(to: resumeDataURL(for: fileName), options: .atomic)
-        excludeFromBackup(partialsDirectory)
+    @discardableResult
+    private func storeResumeData(_ data: Data, for fileName: String) -> Bool {
+        let url = resumeDataURL(for: fileName)
+        do {
+            // 再開情報にリクエストの URL などが含まれるため設定ファイル同様に保護する。
+            try FileManager.default.createDirectory(at: partialsDirectory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try data.write(to: url, options: SettingsStore.writeOptions)
+            SettingsStore.restrictPermissions(url)
+            Self.excludeFromBackup(partialsDirectory)
+            return true
+        } catch {
+            return false
+        }
     }
 
-    private nonisolated static func takeResumeData(for fileName: String) -> Data? {
+    private func takeResumeData(for fileName: String) -> Data? {
         let url = resumeDataURL(for: fileName)
         guard let data = try? Data(contentsOf: url) else { return nil }
         try? FileManager.default.removeItem(at: url)
         return data
     }
 
-    fileprivate nonisolated static func removeResumeData(for fileName: String) {
+    private func removeResumeData(for fileName: String) {
         try? FileManager.default.removeItem(at: resumeDataURL(for: fileName))
     }
-}
 
-extension ModelStore: URLSessionDownloadDelegate {
-    nonisolated func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
-    ) {
-        guard let fileName = downloadTask.taskDescription else { return }
-        Task { @MainActor [weak self] in
-            self?.updateProgress(fileName: fileName, received: totalBytesWritten, total: totalBytesExpectedToWrite)
-        }
-    }
-
-    nonisolated func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didFinishDownloadingTo location: URL
-    ) {
-        guard let fileName = downloadTask.taskDescription else { return }
-        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-        var errorMessage: String?
-
-        metaLock.lock()
-        let expected = expectedSizes[fileName] ?? 0
-        metaLock.unlock()
-        let actualSize = (try? FileManager.default.attributesOfItem(atPath: location.path)[.size] as? Int64) ?? nil
-
-        if status != 200, status != 206 {
-            errorMessage = Self.httpErrorMessage(status)
-        } else if expected > 0, let actualSize, actualSize != expected {
-            // カタログ記載サイズとの完全一致を要求する(配布元での差し替え・
-            // 途中破損をここで検出する。カタログは URL をコミット SHA に固定済み)
-            errorMessage = tr(
-                "ダウンロードしたファイルのサイズが想定と一致しません(想定 \(Format.bytes(expected)) / 実際 \(Format.bytes(actualSize)))。配布元でファイルが変更された可能性があります。",
-                "The downloaded file size does not match the expected size (expected \(Format.bytes(expected)), got \(Format.bytes(actualSize))). The file may have changed at the source."
-            )
-        } else if !Self.looksLikeGGUF(location) {
-            errorMessage = tr("ダウンロードしたファイルが GGUF 形式ではありません(URL を確認してください)", "The downloaded file is not in GGUF format (please check the URL)")
-        } else {
-            // 一時ファイルはこのメソッドを抜けると消えるため、同期的に移動する
-            let dest = ModelStore.directory.appendingPathComponent(fileName)
-            do {
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
-                }
-                try FileManager.default.moveItem(at: location, to: dest)
-                Self.excludeFromBackup(dest)
-                Self.removeResumeData(for: fileName)
-            } catch {
-                errorMessage = tr("ファイルの保存に失敗しました: \(error.localizedDescription)", "Failed to save the file: \(error.localizedDescription)")
-            }
-        }
-
-        let message = errorMessage
-        Task { @MainActor [weak self] in
-            self?.finish(fileName: fileName, error: message)
-        }
-    }
-
-    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error, (error as NSError).code != NSURLErrorCancelled,
-              let fileName = task.taskDescription else { return }
-        // 通信断などの失敗時は再開情報を保存し、次回のダウンロードで途中から再開する
-        var suffix = ""
-        if let resumeData = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
-            Self.storeResumeData(resumeData, for: fileName)
-            suffix = tr(" もう一度ダウンロードすると途中から再開します。", " Download again to resume from where it left off.")
-        }
-        let message = tr("ダウンロードに失敗しました: \(error.localizedDescription)", "Download failed: \(error.localizedDescription)") + suffix
-        Task { @MainActor [weak self] in
-            self?.finish(fileName: fileName, error: message)
-        }
-    }
-
-    private nonisolated static func httpErrorMessage(_ status: Int) -> String {
+    private static func httpErrorMessage(_ status: Int) -> String {
         switch status {
         case 401, 403:
             return tr("配布元がダウンロードを制限しています (HTTP \(status))。モデルの配布条件が変更された可能性があります。アプリの更新や配布元の情報を確認してください。",
@@ -349,11 +317,103 @@ extension ModelStore: URLSessionDownloadDelegate {
             return tr("サーバーがエラーを返しました (HTTP \(status))", "The server returned an error (HTTP \(status))")
         }
     }
+}
 
-    private nonisolated static func looksLikeGGUF(_ url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url),
-              let magic = try? handle.read(upToCount: 4) else { return false }
-        try? handle.close()
-        return magic == Data("GGUF".utf8)
+// 大きなモデルでも必要な進捗だけを MainActor に送る。タスクごとに独立した状態を持つ。
+struct ModelProgressGate {
+    private var last = ModelDownload(totalBytes: 0, receivedBytes: 0)
+
+    mutating func shouldPublish(_ next: ModelDownload) -> Bool {
+        guard next.receivedBytes > last.receivedBytes else { return false }
+        if let fraction = next.fraction {
+            if fraction < 1, fraction - (last.fraction ?? 0) < 0.005 { return false }
+        } else if next.receivedBytes - last.receivedBytes < 16_000_000 {
+            return false
+        }
+        last = next
+        return true
+    }
+}
+
+private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
+    enum Event: Sendable {
+        case progress(ModelDownload)
+        case complete(Outcome)
+    }
+
+    enum Outcome: Sendable {
+        case failed(Error)
+        case invalidStatus(Int)
+        case wrongSize(Int64, Int64)
+        case invalidFormat
+        case saveFailed(Error)
+        case ready(URL)
+    }
+
+    private let destination: URL
+    private let expectedBytes: Int64
+    private let progress = OSAllocatedUnfairLock(initialState: ModelProgressGate())
+    private let receive: @MainActor @Sendable (URLSessionTask, Event) -> Void
+
+    init(destination: URL, expectedBytes: Int64,
+         receive: @escaping @MainActor @Sendable (URLSessionTask, Event) -> Void) {
+        self.destination = destination
+        self.expectedBytes = expectedBytes
+        self.receive = receive
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        let value = ModelDownload(totalBytes: totalBytesExpectedToWrite, receivedBytes: totalBytesWritten)
+        guard progress.withLock({ $0.shouldPublish(value) }) else { return }
+        Task { @MainActor [receive] in receive(downloadTask, .progress(value)) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let error else { return }
+        Task { @MainActor [receive] in receive(task, .complete(.failed(error))) }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        let event = validateAndStage(location, status: (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0)
+        Task { @MainActor [receive] in
+            receive(downloadTask, .complete(event))
+            // キャンセル済みのタスクや保存失敗時の一時ファイルも回収する。
+            if case let .ready(file) = event {
+                try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+            }
+        }
+    }
+
+    private func validateAndStage(_ location: URL, status: Int) -> Outcome {
+        guard status == 200 || status == 206 else { return .invalidStatus(status) }
+        let fm = FileManager.default
+        do {
+            let handle = try FileHandle(forReadingFrom: location)
+            defer { try? handle.close() }
+            if expectedBytes > 0 {
+                let size = try handle.seekToEnd()
+                guard size == expectedBytes else { return .wrongSize(expectedBytes, Int64(clamping: size)) }
+                try handle.seek(toOffset: 0)
+            }
+            guard try handle.read(upToCount: 4) == Data("GGUF".utf8) else { return .invalidFormat }
+
+            // URLSession の一時ファイルはコールバック中のみ有効。保存先と同じ
+            // ボリュームに退避し、最終的な差し替えは現行タスクを確認してから行う。
+            let scratch = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                     appropriateFor: destination, create: true)
+            do {
+                let staged = scratch.appendingPathComponent("model")
+                try fm.moveItem(at: location, to: staged)
+                return .ready(staged)
+            } catch {
+                try? fm.removeItem(at: scratch)
+                throw error
+            }
+        } catch {
+            return .saveFailed(error)
+        }
     }
 }
