@@ -18,14 +18,6 @@ struct HistoryView: View {
         case all(Set<UUID>)
     }
 
-    // 表示が切り詰められる可能性があるか(行数指定の lineLimit に合わせ、
-    // 文字量と改行数の両方で判定する)
-    private static func isClipped(_ text: String, lineLimit: Int, charBudget: Int) -> Bool {
-        if text.count > charBudget { return true }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).count
-        return lines > lineLimit
-    }
-
     private var filtered: [HistoryEntry] {
         guard !query.isEmpty else { return app.history.entries }
         return app.history.entries.filter {
@@ -171,9 +163,8 @@ struct HistoryView: View {
         let expanded = expandedIDs.contains(entry.id)
         let showsRaw = hasRefined && entry.raw != entry.refined
         let isSelected = selectedIDs.contains(entry.id)
-        // 本文は 6 行(約 360 字)、併記の音声入力は 2 行(約 120 字)で切り詰められる
-        let isLong = Self.isClipped(mainText, lineLimit: 6, charBudget: 360)
-            || (showsRaw && Self.isClipped(entry.raw, lineLimit: 2, charBudget: 120))
+        let isLong = !selectionMode && (HistoryPreview.main.needsExpansion(mainText)
+            || (showsRaw && HistoryPreview.original.needsExpansion(entry.raw)))
 
         return HStack(alignment: .top, spacing: 10) {
             // 選択モードのときだけ、行の先頭にチェックマークを出す
@@ -226,7 +217,7 @@ struct HistoryView: View {
 
                 Text(mainText)
                     .font(.system(size: 13))
-                    .lineLimit(expanded ? nil : 6)
+                    .lineLimit(expanded ? nil : HistoryPreview.main.lineLimit)
                     .textSelectionEnabled(!selectionMode)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -252,12 +243,12 @@ struct HistoryView: View {
                         Text(entry.raw)
                             .font(.system(size: 11))
                             .foregroundStyle(.tertiary)
-                            .lineLimit(expanded ? nil : 2)
+                            .lineLimit(expanded ? nil : HistoryPreview.original.lineLimit)
                             .textSelectionEnabled(!selectionMode)
                     }
                 }
 
-                if isLong && !selectionMode {
+                if isLong {
                     Button {
                         if expanded {
                             expandedIDs.remove(entry.id)
