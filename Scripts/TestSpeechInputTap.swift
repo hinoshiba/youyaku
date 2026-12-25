@@ -14,18 +14,20 @@ private enum TestSpeechInputTap {
         let second = Receiver()
         let tap = SpeechInputTap(first)
         let mono = makeBuffer(channels: 1, interleaved: false, frames: 32)
-        precondition(tap.append(mono) != nil && first.received == 1)
+        precondition(tap.append(mono) && first.received == 1)
+        precondition(tap.takeLevel() != nil)
         tap.rotate(to: second)
-        precondition(tap.append(mono) != nil && second.received == 1 && first.received == 1)
+        precondition(tap.append(mono) && second.received == 1 && first.received == 1)
         tap.invalidate()
+        precondition(tap.takeLevel() == nil)
         let replacement = SpeechInputTap(first)
         tap.rotate(to: first)
-        precondition(tap.append(mono) == nil)
+        precondition(!tap.append(mono))
         precondition(first.received == 1 && second.received == 1)
-        precondition(replacement.append(mono) != nil && first.received == 2)
+        precondition(replacement.append(mono) && first.received == 2)
         replacement.invalidate()
         replacement.invalidate()
-        precondition(replacement.append(mono) == nil)
+        precondition(!replacement.append(mono))
 
         var cases = 0
         for channels in [1, 2, 4] {
@@ -47,7 +49,46 @@ private enum TestSpeechInputTap {
             precondition(SpeechInputTap.rms(mono) == 0)
         }
         checkVoiceBoundary()
+        checkMeterBacklog()
         print("Verified tap rotation, invalidation, \(cases) PCM layouts, non-finite input and voice boundary")
+    }
+
+    static func checkMeterBacklog() {
+        let start = ContinuousClock.now
+        let first = Receiver()
+        let second = Receiver()
+        let tap = SpeechInputTap(first, lastVoiceAt: start)
+        let buffer = makeBuffer(channels: 1, interleaved: false, frames: 1)
+        var filtered: CGFloat = 0
+        var scheduled = 0
+        for i in 0..<512 {
+            if i == 128 { tap.rotate(to: second) }
+            // One meaningful voice sample surrounded by silence. Changing
+            // requests must not lose voice timing or duplicate UI work.
+            let value: Float = i == 129 ? 0.5 : 0
+            buffer.floatChannelData![0][0] = value
+            filtered = filtered * 0.6 + SpeechInputTap.normalizedLevel(value) * 0.4
+            if tap.append(buffer, at: start + .milliseconds(i * 20)) { scheduled += 1 }
+        }
+        precondition(scheduled == 1 && first.received == 128 && second.received == 384)
+        precondition(tap.lastVoiceAt == start + .milliseconds(2_580))
+        precondition(tap.takeLevel() == filtered && tap.takeLevel() == nil)
+        buffer.floatChannelData![0][0] = 0.5
+        precondition(tap.append(buffer, at: start + .seconds(11)))
+        precondition(!tap.append(buffer, at: start + .seconds(10)))
+        precondition(tap.invalidate() == start + .seconds(11))
+        precondition(tap.takeLevel() == nil && !tap.append(buffer))
+        precondition(second.received == 386)
+
+        // Constant sound still restarts the silence interval even after
+        // the displayed value no longer changes.
+        let steady = SpeechInputTap(first, lastVoiceAt: start)
+        for i in 1...200 {
+            _ = steady.append(buffer, at: start + .milliseconds(i))
+            _ = steady.takeLevel()
+        }
+        precondition(!steady.append(buffer, at: start + .seconds(1)))
+        precondition(steady.lastVoiceAt == start + .seconds(1))
     }
 
     // The original left-to-right Float sum controls the silence timer.
