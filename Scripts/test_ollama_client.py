@@ -33,16 +33,49 @@ class Fixture(BaseHTTPRequestHandler):
         elif base == "failure":
             status = 503
             payload = [{"error": "offline"}]
+        elif base == "interrupted":
+            payload = payload[:1]
+        elif base == "empty":
+            payload = []
+        elif base == "stream-error":
+            payload = [payload[0], {"error": "server stopped"}, *payload[1:]]
+        elif base == "error-at-end":
+            payload[-1]["error"] = "incomplete"
+        elif base == "separators" and action == "chat":
+            payload = [{"message": {"thinking": "…"}, "done": False},
+                       {"message": {"content": "A\u2028B\u0085C\u2029D"}}, {"done": True}]
+        elif base == "hold" and action == "pull":
+            payload = [{"status": "downloading", "completed": 3, "total": 4}, {"error": "stale pull"}]
+        elif base in ("long-error", "unknown-length"):
+            status = 502
+            payload = [{"error": "x" * 65536}]
         body = b"".join(json.dumps(row, ensure_ascii=False).encode() + b"\n" for row in payload)
+        if base == "malformed":
+            body = body.replace(b"\n", b"\n{broken\n", 1)
+        elif base == "spaces":
+            body = b"  \r\n" + body.rstrip(b"\n").replace(b"\n", b"\r\n\t \n")
+        elif base == "trailing":
+            body += b'{"error":"after completion"}\n'
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
+        if base != "unknown-length":
+            self.send_header("Content-Length", str(len(body)))
         self.send_header("Set-Cookie", "fixture=example; Path=/")
         self.send_header("Cache-Control", "max-age=3600")
         for key, value in headers.items():
             self.send_header(key, value)
         self.end_headers()
-        self.wfile.write(body)
+        if base == "hold":
+            head, body = body.split(b"\n", 1)
+            self.wfile.write(head + b"\n")
+            self.wfile.flush()
+            self.server.resume.wait(5)
+        elif base == "retry":
+            self.server.resume.set()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # Cancellation and bounded reads may close a response early.
 
     do_GET = do_POST = do_DELETE = handle_api
 
@@ -51,6 +84,7 @@ def exercise(binary):
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server, \
             ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as other:
         server.other = other.server_port
+        server.resume = threading.Event()
         for target in (server, other):
             target.requests = []
             threading.Thread(target=target.serve_forever, daemon=True).start()
@@ -62,6 +96,8 @@ def exercise(binary):
         result.check_returncode()
         assert not other.requests, "A request left the configured origin"
         assert all(cookie is None for _, _, _, cookie, _ in server.requests)
+        for path in ("interrupted", "empty", "malformed", "stream-error", "error-at-end", "hold"):
+            assert not any(base == path and action == "tags" for _, base, action, _, _ in server.requests)
         for base in ("direct", "forwarded"):
             requests = [r for r in server.requests if r[1] == base]
             assert {r[2] for r in requests} == {"version", "tags", "pull", "delete", "chat"}

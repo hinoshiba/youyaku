@@ -65,7 +65,7 @@ struct PullProgress: Equatable {
     var completed: Int64?
 
     var fraction: Double? {
-        guard let total, let completed, total > 0 else { return nil }
+        guard let total, let completed, total > 0, (0...total).contains(completed) else { return nil }
         return Double(completed) / Double(total)
     }
 }
@@ -206,24 +206,24 @@ final class OllamaClient: ObservableObject {
                 req.httpBody = try JSONEncoder().encode(PullRequest(model: name, stream: true))
 
                 let (bytes, response) = try await OllamaTransport.session.bytes(for: req)
+                defer { bytes.task.cancel() }
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                     throw YouyakuError(tr("モデルの取得を開始できませんでした", "Could not start downloading the model"))
                 }
-                for try await line in bytes.lines {
-                    if Task.isCancelled { break }
-                    guard let data = line.data(using: .utf8) else { continue }
-                    if let err = try? JSONDecoder().decode(ErrorResponse.self, from: data), !err.error.isEmpty {
-                        throw YouyakuError(err.error)
-                    }
-                    if let chunk = try? JSONDecoder().decode(PullChunk.self, from: data) {
-                        self.pulls[name] = PullProgress(
-                            status: Self.localizedPullStatus(chunk.status),
-                            total: chunk.total ?? self.pulls[name]?.total,
-                            completed: chunk.completed ?? self.pulls[name]?.completed
-                        )
-                        if chunk.status == "success" { break }
-                    }
+                try await Self.readStream(PullChunk.self, from: bytes) { @MainActor chunk in
+                    guard self.pullGenerations[name] == generation else { throw CancellationError() }
+                    if let error = chunk.error, !error.isEmpty { throw YouyakuError(error) }
+                    guard let status = chunk.status, !status.isEmpty else { throw StreamError.invalid }
+                    let previous = self.pulls[name]
+                    let progress = PullProgress(
+                        status: Self.localizedPullStatus(status),
+                        total: chunk.total ?? previous?.total,
+                        completed: chunk.completed ?? previous?.completed
+                    )
+                    if progress != previous { self.pulls[name] = progress }
+                    return status == "success"
                 }
+                try Task.checkCancellation()
                 await self.refreshModels()
             } catch is CancellationError {
                 // ユーザーによるキャンセル
@@ -288,28 +288,29 @@ final class OllamaClient: ObservableObject {
                     ))
 
                     let (bytes, response) = try await OllamaTransport.session.bytes(for: req)
+                    defer { bytes.task.cancel() }
                     let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                     if code != 200 {
-                        var body = ""
-                        for try await line in bytes.lines { body += line }
-                        if let data = body.data(using: .utf8),
-                           let err = try? JSONDecoder().decode(ErrorResponse.self, from: data) {
+                        // A proxy may send a large HTML error page. Keep short JSON diagnostics only.
+                        var body = Data()
+                        let limit = 16 * 1024
+                        if response.expectedContentLength <= limit {
+                            for try await byte in bytes.prefix(limit + 1) { body.append(byte) }
+                        }
+                        if body.count <= limit,
+                           let err = try? JSONDecoder().decode(ErrorResponse.self, from: body), !err.error.isEmpty {
                             throw YouyakuError(err.error)
                         }
                         throw YouyakuError(tr("LLM サーバーがエラーを返しました (HTTP \(code))", "The LLM server returned an error (HTTP \(code))"))
                     }
 
-                    for try await line in bytes.lines {
-                        try Task.checkCancellation()
-                        guard let data = line.data(using: .utf8) else { continue }
-                        if let err = try? JSONDecoder().decode(ErrorResponse.self, from: data), !err.error.isEmpty {
-                            throw YouyakuError(err.error)
-                        }
-                        guard let chunk = try? JSONDecoder().decode(ChatChunk.self, from: data) else { continue }
+                    try await Self.readStream(ChatChunk.self, from: bytes) { chunk in
+                        if let error = chunk.error, !error.isEmpty { throw YouyakuError(error) }
+                        guard chunk.message != nil || chunk.done != nil else { throw StreamError.invalid }
                         if let content = chunk.message?.content, !content.isEmpty {
                             continuation.yield(content)
                         }
-                        if chunk.done == true { break }
+                        return chunk.done == true
                     }
                     continuation.finish()
                 } catch {
@@ -317,6 +318,50 @@ final class OllamaClient: ObservableObject {
                 }
             }
             continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// NDJSON uses ASCII line breaks. A Unicode newline inside a JSON string
+    /// is content, so AsyncBytes.lines would split a valid message in two.
+    private nonisolated static func readStream<Chunk: Decodable & Sendable>(
+        _ type: Chunk.Type, from bytes: URLSession.AsyncBytes,
+        receive: @Sendable (Chunk) async throws -> Bool
+    ) async throws {
+        let decoder = JSONDecoder()
+        var line: [UInt8] = []
+        line.reserveCapacity(512)
+        func consume(_ data: Data) async throws -> Bool {
+            try Task.checkCancellation()
+            guard let chunk = try? decoder.decode(type, from: data) else {
+                throw StreamError.invalid
+            }
+            return try await receive(chunk)
+        }
+
+        for try await byte in bytes {
+            if byte == 10 || byte == 13 {
+                if line.isEmpty { continue }
+                if try await consume(Data(line)) { return }
+                line.removeAll(keepingCapacity: true)
+            } else if !line.isEmpty || (byte != 32 && byte != 9) {
+                // Bound individual records, not the length of the conversation.
+                guard line.count < 16 * 1024 * 1024 else { throw StreamError.invalid }
+                line.append(byte)
+            }
+        }
+        try Task.checkCancellation()
+        if !line.isEmpty, try await consume(Data(line)) { return }
+        throw StreamError.incomplete
+    }
+
+    private enum StreamError: LocalizedError {
+        case invalid, incomplete
+
+        var errorDescription: String? {
+            switch self {
+            case .invalid: return tr("Ollama の応答を読み取れませんでした", "Invalid Ollama response")
+            case .incomplete: return tr("Ollama の応答が途中で終了しました", "The Ollama response ended early")
+            }
         }
     }
 
@@ -343,7 +388,8 @@ final class OllamaClient: ObservableObject {
     }
 
     private struct PullChunk: Decodable {
-        let status: String
+        let error: String?
+        let status: String?
         let total: Int64?
         let completed: Int64?
     }
@@ -367,6 +413,7 @@ final class OllamaClient: ObservableObject {
 
     private struct ChatChunk: Decodable {
         struct Message: Decodable { let content: String? }
+        let error: String?
         let message: Message?
         let done: Bool?
     }
