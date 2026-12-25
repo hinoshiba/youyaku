@@ -41,8 +41,7 @@ final class AppState: ObservableObject {
 
     private var refineTask: Task<Void, Never>?
     private var dismissWork: DispatchWorkItem?
-    private var isStopping = false
-    private var isStartingRecording = false
+    private let recordingTransition = RecordingTransition()
     private var sessionHistoryID: UUID?   // このセッションの履歴エントリ(音声入力を先に保存)
     private var sessionLocaleID = "ja-JP" // 録音時の認識言語(整形プロンプトの言語をこれに合わせる)
     private var cancellables: Set<AnyCancellable> = []
@@ -74,12 +73,13 @@ final class AppState: ObservableObject {
         HotkeyManager.shared.onHotkey = { [weak self] in self?.toggle() }
         hotkeyActive = HotkeyManager.shared.register(settings.value.hotkey)
         speech.onAutoStop = { [weak self] reason in
-            Task { await self?.finishRecording(autoStopReason: reason) }
+            self?.finishRecording(autoStopReason: reason)
         }
         // 認識が構成上そもそも使えない(ディクテーションがオフ等)場合は、
         // 無言のまま止めず、原因と対処を明確なエラーとして表示する
         speech.onUnavailable = { [weak self] message in
             guard let self, self.phase == .recording else { return }
+            self.recordingTransition.cancel()
             self.refineTask?.cancel()
             self.refineTask = nil
             self.dismissWork?.cancel()
@@ -123,11 +123,12 @@ final class AppState: ObservableObject {
     // MARK: - セッション制御
 
     func toggle() {
+        guard !recordingTransition.isPending else { return }
         switch phase {
         case .idle:
             startRecording()
         case .recording:
-            Task { await finishRecording() }
+            finishRecording()
         case .refining:
             cancelRefine()
         case .result, .empty, .error:
@@ -137,36 +138,28 @@ final class AppState: ObservableObject {
     }
 
     func startRecording() {
+        guard !recordingTransition.isPending else { return }
         guard phase == .idle else { return }
         Paster.delivery.cancelUnsentPaste()
         dismissWork?.cancel()
-        statusMessage = nil
-        transcript = ""
-        refined = ""
-        sessionHistoryID = nil
         beginRecording(resumingFrom: "")
     }
 
     /// 確定画面から、ここまでの文字起こしを保持したまま録音を再開する(⌘↩)。
     /// 意図せず中断された長い口述を失わずに続けるための機能
     func resumeRecording() {
+        guard !recordingTransition.isPending else { return }
         guard phase == .result, !transcript.isEmpty else { return }
         dismissWork?.cancel()
         refineTask?.cancel()
         refineTask = nil
-        statusMessage = nil
-        refined = ""
-        // sessionHistoryID は維持し、finishRecording で同じ履歴エントリを更新する
         beginRecording(resumingFrom: transcript)
     }
 
     private func beginRecording(resumingFrom base: String) {
-        // 権限確認の await 中は phase が変わらないため、フラグで二重進入を防ぐ
-        guard !isStartingRecording else { return }
-        isStartingRecording = true
-        Task {
-            defer { isStartingRecording = false }
-            let permission = await Permissions.ensureSpeechAndMic()
+        statusMessage = nil
+        recordingTransition.perform(Permissions.ensureSpeechAndMic) { [weak self] permission in
+            guard let self else { return }
             guard permission.ok else {
                 phase = .error(permission.message)
                 hud.show()
@@ -183,6 +176,11 @@ final class AppState: ObservableObject {
                     autoStopAfter: s.autoStop ? s.autoStopSeconds : nil,
                     inputDeviceUID: s.inputDeviceUID
                 ), resumingFrom: base)
+                // Keep the previous result until a new recording actually starts.
+                // A resumed take continues to update the same history entry.
+                if base.isEmpty { sessionHistoryID = nil }
+                transcript = base
+                refined = ""
                 phase = .recording
                 hud.show()
                 playSound("Pop")
@@ -199,16 +197,17 @@ final class AppState: ObservableObject {
            "Recognition was interrupted; your dictation so far has been kept. Press ⌘↩ to resume.")
     }
 
-    func finishRecording(autoStopReason: SpeechRecognizer.AutoStopReason? = nil) async {
-        // await 中に phase が .recording のままになるため、再入をフラグで防ぐ
-        guard phase == .recording, !isStopping else { return }
-        isStopping = true
-        defer { isStopping = false }
+    private func finishRecording(autoStopReason: SpeechRecognizer.AutoStopReason? = nil) {
+        guard phase == .recording, !recordingTransition.isPending else { return }
         playSound("Tink")
-        let text = await speech.stop().trimmingCharacters(in: .whitespacesAndNewlines)
-        // await 中に esc 等でセッションが破棄された場合は何もしない
-        // (履歴は cancelSession 側で保存済み。二重保存やセッション復活を防ぐ)
+        recordingTransition.perform({ [speech] in await speech.stop() }) { [weak self] text in
+            self?.completeRecording(text, autoStopReason: autoStopReason)
+        }
+    }
+
+    private func completeRecording(_ result: String, autoStopReason: SpeechRecognizer.AutoStopReason?) {
         guard phase == .recording else { return }
+        let text = result.trimmingCharacters(in: .whitespacesAndNewlines)
         transcript = text
 
         guard !text.isEmpty else {
@@ -337,7 +336,7 @@ final class AppState: ObservableObject {
             } catch is CancellationError {
                 // dismiss 済み(音声入力は履歴に保存済み)
             } catch {
-                guard self.phase == .refining else { return }
+                guard !Task.isCancelled, self.phase == .refining else { return }
                 self.refined = self.transcript
                 self.statusMessage = tr("整形に失敗したため原文を表示(\(modelLabel)): \(error.localizedDescription)", "Refinement failed; showing the original text (\(modelLabel)): \(error.localizedDescription)")
                 self.phase = .result
@@ -347,6 +346,7 @@ final class AppState: ObservableObject {
 
     func retryRefine() {
         guard phase == .result, settings.value.refineMode != .raw else { return }
+        recordingTransition.cancel()
         refine()
     }
 
@@ -364,6 +364,7 @@ final class AppState: ObservableObject {
 
     func accept() {
         guard phase == .result, !refined.isEmpty else { return }
+        recordingTransition.cancel()
         let s = settings.value
         // 履歴は finishRecording(音声入力)と refine 成功時(変換結果)で保存済み
 
@@ -411,6 +412,7 @@ final class AppState: ObservableObject {
 
     func copyOnly() {
         guard phase == .result else { return }
+        recordingTransition.cancel()
         dismissWork?.cancel()
         guard Paster.delivery.copy(refined) else {
             statusMessage = DeliveryResult.copyFailed.message
@@ -441,6 +443,7 @@ final class AppState: ObservableObject {
     }
 
     func dismiss() {
+        recordingTransition.cancel()
         Paster.delivery.cancelUnsentPaste()
         dismissWork?.cancel()
         refineTask?.cancel()
@@ -473,7 +476,7 @@ final class AppState: ObservableObject {
         case 36, 76: // return / enter
             switch phase {
             case .recording:
-                Task { await finishRecording() }
+                finishRecording()
             case .result:
                 if event.modifierFlags.contains(.command) {
                     resumeRecording()   // ⌘↩ = 続きから再開

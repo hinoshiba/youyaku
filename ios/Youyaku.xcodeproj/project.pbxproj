@@ -31,6 +31,7 @@
 		AD5EF0E7A0D688EC50677F58 /* L10n.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5EB0E021480C8BE23A3CABE /* L10n.swift */; };
 		AEE225B5BB650F8D8956747F /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE52EA53C417D35EAAAAC3E1 /* SettingsView.swift */; };
 		CFF3A17904AE0F45E32946C5 /* Haptics.swift in Sources */ = {isa = PBXBuildFile; fileRef = E04891BE3FE56BC5ACB33341 /* Haptics.swift */; };
+		ED3FF9B9972DC1687841D46A /* RecordingTransition.swift in Sources */ = {isa = PBXBuildFile; fileRef = D763B3F3102D37F9B6CEF042 /* RecordingTransition.swift */; };
 		F25C76C206C3ABC8D27CBA6C /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 879A310D96DEA22DB05124F8 /* Theme.swift */; };
 		F6104E63ED510DE7EE5CA9E7 /* llama.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = E645310D332A9EFAA260DEB6 /* llama.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		FA71EFDE8C9A84A223E5E3A6 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F6DBC68A5B46F1A8FA769C3 /* AppModel.swift */; };
@@ -73,6 +74,7 @@
 		B422ECC19EB00F95E5A5AE71 /* LlamaEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LlamaEngine.swift; sourceTree = "<group>"; };
 		BA1EBFD96C09593D309612D6 /* Refiner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Refiner.swift; sourceTree = "<group>"; };
 		D2121AF19A5A038CD46F223D /* WaveformView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformView.swift; sourceTree = "<group>"; };
+		D763B3F3102D37F9B6CEF042 /* RecordingTransition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingTransition.swift; sourceTree = "<group>"; };
 		DDABA71F3C0010BAE3C5C6BB /* Settings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Settings.swift; sourceTree = "<group>"; };
 		E04891BE3FE56BC5ACB33341 /* Haptics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Haptics.swift; sourceTree = "<group>"; };
 		E645310D332A9EFAA260DEB6 /* llama.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = llama.xcframework; path = "../Vendor/build-apple/llama.xcframework"; sourceTree = "<group>"; };
@@ -125,6 +127,7 @@
 		6DEBCCDFB90B77159D0E41A6 /* Speech */ = {
 			isa = PBXGroup;
 			children = (
+				D763B3F3102D37F9B6CEF042 /* RecordingTransition.swift */,
 				398AE08197E544D255C2F4E7 /* SpeechRecognizer.swift */,
 			);
 			path = Speech;
@@ -317,6 +320,7 @@
 				7B150200D17223DF277F4114 /* LlamaEngine.swift in Sources */,
 				4135B22193F65536E4872861 /* ModelStore.swift in Sources */,
 				95CDEE4C7B9F8B68342ECE17 /* ModelsView.swift in Sources */,
+				ED3FF9B9972DC1687841D46A /* RecordingTransition.swift in Sources */,
 				0EAFD6310717F8CCFDD0C75F /* Refiner.swift in Sources */,
 				1FB83B4E25B656E0B8FA93CF /* Sanitizer.swift in Sources */,
 				055AF4301D6087602C0E9E55 /* Settings.swift in Sources */,
