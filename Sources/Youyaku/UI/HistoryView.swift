@@ -57,6 +57,16 @@ struct HistoryView: View {
                 }
             }
         }
+        .onAppear { app.history.refreshIfChanged() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            app.history.refreshIfChanged()
+        }
+        .onChange(of: app.history.refreshRevision) { _, _ in
+            pendingDelete = nil
+            copiedID = nil
+            expandedIDs = []
+            exitSelectionMode()
+        }
         .confirmationDialog(
             confirmTitle,
             isPresented: Binding(
@@ -182,7 +192,7 @@ struct HistoryView: View {
                     // 選択モード中は行ごとの操作ボタンを隠す(タップは選択トグルに専念)
                     if !selectionMode {
                         Button {
-                            guard Paster.delivery.copy(mainText) else { return }
+                            guard app.history.canUse(entry), Paster.delivery.copy(mainText) else { return }
                             copiedID = entry.id
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                                 if copiedID == entry.id { copiedID = nil }
@@ -221,6 +231,7 @@ struct HistoryView: View {
                                 .foregroundStyle(.tertiary)
                             if !selectionMode {
                                 Button {
+                                    guard app.history.canUse(entry) else { return }
                                     Paster.delivery.copy(entry.raw)
                                 } label: {
                                     Image(systemName: "doc.on.doc")

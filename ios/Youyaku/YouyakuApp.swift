@@ -16,8 +16,8 @@ struct YouyakuApp: App {
                     // (Metal 推論はバックグラウンドで実行できずクラッシュするため)
                     if newPhase == .background {
                         app.enteredBackground()
-                    } else if newPhase == .active, app.history.storageIssue == .unreadable {
-                        app.history.retry()
+                    } else if newPhase == .active {
+                        app.history.refreshIfChanged()
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(

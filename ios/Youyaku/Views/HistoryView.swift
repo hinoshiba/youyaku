@@ -82,6 +82,11 @@ struct HistoryView: View {
                     }
                 }
             }
+            .onAppear { app.history.refreshIfChanged() }
+            .onChange(of: app.history.refreshRevision) { _, _ in
+                pendingDelete = nil
+                exitEditMode()
+            }
             .confirmationDialog(
                 tr("履歴を削除しますか?", "Delete history?"),
                 isPresented: Binding(
@@ -158,10 +163,12 @@ struct HistoryView: View {
             }
             HStack(spacing: 16) {
                 Button {
+                    guard app.history.canUse(entry) else { return }
                     Clipboard.copy(mainText)
                     Haptics.tap()
                 } label: { Label(tr("コピー", "Copy"), systemImage: "doc.on.doc").font(.system(size: 11)) }
                 Button {
+                    guard app.history.canUse(entry) else { return }
                     shareText = mainText
                 } label: { Label(tr("共有", "Share"), systemImage: "square.and.arrow.up").font(.system(size: 11)) }
                 Spacer()
