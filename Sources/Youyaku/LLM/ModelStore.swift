@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import os
@@ -20,6 +21,7 @@ struct LocalModel: Identifiable, Hashable {
 struct ModelDownload {
     var totalBytes: Int64
     var receivedBytes: Int64
+    var isVerifying = false
 
     var fraction: Double? {
         guard totalBytes > 0 else { return nil }
@@ -38,6 +40,7 @@ final class ModelStore: ObservableObject {
     var onInstalled: ((String) -> Void)?
 
     private var tasks: [String: URLSessionDownloadTask] = [:]
+    private var verifications: [String: Task<Bool, Error>] = [:]
     private var pendingCancellations: [String: Int] = [:]
     private let directory: URL
 
@@ -101,7 +104,13 @@ final class ModelStore: ObservableObject {
         return name
     }
 
-    func download(from url: URL, fileName rawFileName: String, expectedBytes: Int64? = nil) {
+    func download(_ model: BuiltinModel) {
+        download(from: model.url, fileName: model.fileName,
+                 expectedBytes: model.sizeBytes, expectedSHA256: model.sha256)
+    }
+
+    func download(from url: URL, fileName rawFileName: String,
+                  expectedBytes: Int64? = nil, expectedSHA256: String? = nil) {
         guard let fileName = Self.sanitizedFileName(rawFileName) else {
             lastError = tr("ファイル名に使用できない文字が含まれています", "The file name contains characters that cannot be used")
             return
@@ -125,7 +134,7 @@ final class ModelStore: ObservableObject {
         // 再開時もタスクごとに保存先と予定サイズを固定する。
         task.delegate = ModelTransfer(destination: directory.appendingPathComponent(fileName),
                                       expectedBytes: expectedBytes ?? 0) { [weak self] task, event in
-            self?.receive(event, from: task, fileName: fileName)
+            await self?.receive(event, from: task, fileName: fileName, expectedSHA256: expectedSHA256)
         }
         tasks[fileName] = task
         task.resume()
@@ -149,6 +158,11 @@ final class ModelStore: ObservableObject {
     func cancel(_ fileName: String) {
         guard let task = tasks.removeValue(forKey: fileName) else { return }
         downloads[fileName] = nil
+        if let check = verifications.removeValue(forKey: fileName) {
+            // 転送は完了済み。検証中のファイルは再開情報に残さない。
+            check.cancel()
+            return
+        }
         let id = task.taskIdentifier
         pendingCancellations[fileName] = id
         task.cancel { [weak self] data in
@@ -189,15 +203,32 @@ final class ModelStore: ObservableObject {
 
     // MARK: - 完了処理(デリゲートから)
 
-    private func receive(_ event: ModelTransfer.Event, from task: URLSessionTask, fileName: String) {
+    private func receive(_ event: ModelTransfer.Event, from task: URLSessionTask,
+                         fileName: String, expectedSHA256: String?) async {
         // ファイル名が再利用されても、前のタスクは新しい状態やモデルを書き換えない。
-        guard tasks[fileName] === task else { return }
+        guard tasks[fileName] === task, verifications[fileName] == nil else { return }
         switch event {
         case let .progress(value):
             if value.receivedBytes >= (downloads[fileName]?.receivedBytes ?? 0) {
                 downloads[fileName] = value
             }
-        case let .complete(outcome):
+        case .complete(var outcome):
+            if case let .ready(staged) = outcome, let expectedSHA256 {
+                let check = Task.detached(priority: .utility) {
+                    try ModelTransfer.matchesSHA256(of: staged, expected: expectedSHA256)
+                }
+                verifications[fileName] = check
+                downloads[fileName]?.isVerifying = true
+                let result = await check.result
+                // 検証中にキャンセル、削除、同名ファイルの再取得ができる。
+                guard tasks[fileName] === task else { return }
+                verifications[fileName] = nil
+                switch result {
+                case .success(true): break
+                case .success(false): outcome = .wrongDigest
+                case let .failure(error): outcome = .saveFailed(error)
+                }
+            }
             tasks[fileName] = nil
             downloads[fileName] = nil
             finish(outcome, fileName: fileName)
@@ -236,6 +267,11 @@ final class ModelStore: ObservableObject {
             lastError = tr(
                 "ダウンロードしたファイルのサイズが想定と一致しません(想定 \(expectedLabel) / 実際 \(actualLabel))。配布元でファイルが変更された可能性があります。",
                 "The downloaded file size does not match the expected size (expected \(expectedLabel), got \(actualLabel)). The file may have changed at the source."
+            )
+        case .wrongDigest:
+            lastError = tr(
+                "モデルの検証に失敗しました。ダウンロードしたファイルは保存されませんでした。もう一度お試しください。",
+                "Model verification failed. The downloaded file was not installed. Please try again."
             )
         case .invalidFormat:
             lastError = tr("ダウンロードしたファイルが GGUF 形式ではありません(URL を確認してください)", "The downloaded file is not in GGUF format (please check the URL)")
@@ -345,6 +381,7 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
         case failed(Error)
         case invalidStatus(Int)
         case wrongSize(Int64, Int64)
+        case wrongDigest
         case invalidFormat
         case saveFailed(Error)
         case ready(URL)
@@ -353,10 +390,10 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
     private let destination: URL
     private let expectedBytes: Int64
     private let progress = OSAllocatedUnfairLock(initialState: ModelProgressGate())
-    private let receive: @MainActor @Sendable (URLSessionTask, Event) -> Void
+    private let receive: @MainActor @Sendable (URLSessionTask, Event) async -> Void
 
     init(destination: URL, expectedBytes: Int64,
-         receive: @escaping @MainActor @Sendable (URLSessionTask, Event) -> Void) {
+         receive: @escaping @MainActor @Sendable (URLSessionTask, Event) async -> Void) {
         self.destination = destination
         self.expectedBytes = expectedBytes
         self.receive = receive
@@ -367,24 +404,38 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
                     totalBytesExpectedToWrite: Int64) {
         let value = ModelDownload(totalBytes: totalBytesExpectedToWrite, receivedBytes: totalBytesWritten)
         guard progress.withLock({ $0.shouldPublish(value) }) else { return }
-        Task { @MainActor [receive] in receive(downloadTask, .progress(value)) }
+        Task { @MainActor [receive] in await receive(downloadTask, .progress(value)) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
-        Task { @MainActor [receive] in receive(task, .complete(.failed(error))) }
+        Task { @MainActor [receive] in await receive(task, .complete(.failed(error))) }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
         let event = validateAndStage(location, status: (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0)
         Task { @MainActor [receive] in
-            receive(downloadTask, .complete(event))
+            await receive(downloadTask, .complete(event))
             // キャンセル済みのタスクや保存失敗時の一時ファイルも回収する。
             if case let .ready(file) = event {
                 try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
             }
         }
+    }
+
+    // 数 GB のモデルを一括で読み込まず、メインスレッドや別の転送も止めない。
+    static func matchesSHA256(of file: URL, expected: String) throws -> Bool {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while true {
+            try Task.checkCancellation()
+            guard let block = try autoreleasepool(invoking: { try handle.read(upToCount: 1_048_576) }),
+                  !block.isEmpty else { break }
+            hash.update(data: block)
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined() == expected
     }
 
     private func validateAndStage(_ location: URL, status: Int) -> Outcome {

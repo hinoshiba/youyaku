@@ -29,9 +29,30 @@ enum TestModelDownloads {
         precondition(!accept(100_000_000, 100_000_000))
     }
 
+    private static func checkCatalog() throws {
+        struct Entry: Decodable {
+            let name: String
+            let url: URL
+            let bytes: Int64
+            let sha256: String
+        }
+        let manifest = URL(fileURLWithPath: CommandLine.arguments[2])
+        let entries = try JSONDecoder().decode([Entry].self, from: Data(contentsOf: manifest))
+        let catalog = BuiltinCatalog.all
+        precondition(!entries.isEmpty && entries.count == catalog.count)
+        precondition(Set(entries.map(\.name)).count == entries.count)
+        for entry in entries {
+            let model = catalog.first { $0.fileName == entry.name }!
+            precondition(model.url == entry.url && model.sizeBytes == entry.bytes)
+            precondition(model.sha256 == entry.sha256 && model.sha256.utf8.count == 64)
+            precondition(model.sha256.allSatisfy { "0123456789abcdef".contains($0) })
+        }
+    }
+
     @MainActor
     static func main() async throws {
         checkProgress()
+        try checkCatalog()
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? fm.removeItem(at: root) }
@@ -46,8 +67,9 @@ enum TestModelDownloads {
         var installs = [String]()
         store.onInstalled = { installs.append($0) }
 
-        func start(_ path: String, expected: Int64? = nil) {
-            store.download(from: endpoint.appendingPathComponent(path), fileName: name, expectedBytes: expected)
+        func start(_ path: String, expected: Int64? = nil, digest: String? = nil) {
+            store.download(from: endpoint.appendingPathComponent(path), fileName: name,
+                           expectedBytes: expected, expectedSHA256: digest)
         }
 
         // Wait for real progress before cancelling. Keep the old delegate to replay delayed callbacks.
@@ -74,7 +96,9 @@ enum TestModelDownloads {
         store.cancel(name)
         try await waitFor { fm.fileExists(atPath: partial.path) }
 
-        start("second", expected: 4_194_304)
+        // Check the whole file, including bytes received before a resume.
+        start("second", expected: 4_194_304,
+              digest: "47870c2b370a28bbcb71632e789eeb7d0c7a511d119eb37237ac326139078faa")
         try await waitFor { store.downloads.isEmpty }
         let received = try Data(contentsOf: destination)
         precondition(received.count == 4_194_304 && received.last == 66)
@@ -87,6 +111,12 @@ enum TestModelDownloads {
             let current = try Data(contentsOf: destination)
             precondition(store.lastError != nil && installs == [name] && current == received)
         }
+
+        // Correct length and header, wrong contents. Keep the working model.
+        start("replacement", expected: 16_384, digest: String(repeating: "0", count: 64))
+        try await waitFor { store.downloads.isEmpty }
+        let preserved = try Data(contentsOf: destination)
+        precondition(store.lastError != nil && installs == [name] && preserved == received)
 
         start("replacement")
         try await waitFor { store.downloads.isEmpty }

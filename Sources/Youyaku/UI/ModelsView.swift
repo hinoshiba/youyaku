@@ -262,6 +262,7 @@ struct ModelsView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 10) {
                     stars(model.japaneseStars)
+                        .fixedSize(horizontal: true, vertical: false)
                     Text(model.sizeLabel)
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
@@ -336,7 +337,7 @@ struct ModelsView: View {
                     consentModel = nil
                 }
                 Button(tr("同意してダウンロード", "Agree & Download")) {
-                    app.modelStore.download(from: model.url, fileName: model.fileName, expectedBytes: model.sizeBytes)
+                    app.modelStore.download(model)
                     consentModel = nil
                 }
                 .buttonStyle(.borderedProminent)
@@ -360,6 +361,7 @@ struct ModelsView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text(tr("キャンセル", "Cancel")))
                 .help(tr("キャンセル", "Cancel"))
             }
             ProgressView(value: progress.fraction)
@@ -369,6 +371,7 @@ struct ModelsView: View {
     }
 
     private func builtinProgressLabel(_ p: ModelDownload) -> String {
+        if p.isVerifying { return tr("モデルを検証中…", "Verifying model…") }
         if let fraction = p.fraction, p.totalBytes > 0 {
             return "\(Int(fraction * 100))%(\(Format.bytes(p.receivedBytes)) / \(Format.bytes(p.totalBytes)))"
         }
