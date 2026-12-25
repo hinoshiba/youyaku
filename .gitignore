@@ -56,3 +56,33 @@ DerivedData/
 *.certSigningRequest
 _site/
 __pycache__/
+
+# Xcode reports and Instruments captures
+*.xcactivitylog
+*.xcdistributionlogs
+*.xclogarchive
+*.xccrashpoint
+*.trace
+*.xcresult.zip
+*.xcarchive.zip
+*.xcdistributionlogs.zip
+*.trace.zip
+
+# Local Xcode overrides and credentials
+.xcode.env.local
+*.local.xcconfig
+Local.xcconfig
+Secrets.xcconfig
+ExportOptions.plist
+.netrc
+credentials.json
+credentials.local.json
+*.cer
+
+# Key files on case-sensitive filesystems
+*.[pP]8
+*.[pP]12
+*.[pP][fF][xX]
+*.[pP][eE][mM]
+*.[kK][eE][yY]
+*.[pP][kK][cC][sS]12
