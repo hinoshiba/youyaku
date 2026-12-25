@@ -14,6 +14,7 @@
 		11C323BB824F4612226644A6 /* BuiltinCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E5DC7968F83125722241B71 /* BuiltinCatalog.swift */; };
 		1B4BD321DCBB391B38F5B66D /* SpeechRecognizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 398AE08197E544D255C2F4E7 /* SpeechRecognizer.swift */; };
 		1FB83B4E25B656E0B8FA93CF /* Sanitizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80FE237C7A0FA7926CAF7D7D /* Sanitizer.swift */; };
+		2F93D6B5016D369EB4925898 /* SnapshotPrivacy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41A05F765502C37E94B1E43F /* SnapshotPrivacy.swift */; };
 		3251ECE302B1377F4D426BF4 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 76D35615D27D3CEAF42B71F6 /* Assets.xcassets */; };
 		32FD458D5BE07A076BC00FDE /* YouyakuApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46EC403B19DADABE9AB15F63 /* YouyakuApp.swift */; };
 		3F1184FE3692F1EFD4EDD33F /* iOSPermissions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31414098C35C67A22A4073A6 /* iOSPermissions.swift */; };
@@ -62,6 +63,7 @@
 		3583D1AFDD1FA99B675E7299 /* THIRD_PARTY_LICENSES.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = THIRD_PARTY_LICENSES.txt; sourceTree = "<group>"; };
 		398AE08197E544D255C2F4E7 /* SpeechRecognizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechRecognizer.swift; sourceTree = "<group>"; };
 		3E5DC7968F83125722241B71 /* BuiltinCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuiltinCatalog.swift; sourceTree = "<group>"; };
+		41A05F765502C37E94B1E43F /* SnapshotPrivacy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnapshotPrivacy.swift; sourceTree = "<group>"; };
 		461FC40D3E08CB469D3FC188 /* Youyaku.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Youyaku.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		46EC403B19DADABE9AB15F63 /* YouyakuApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouyakuApp.swift; sourceTree = "<group>"; };
 		76D35615D27D3CEAF42B71F6 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -229,6 +231,7 @@
 				E04891BE3FE56BC5ACB33341 /* Haptics.swift */,
 				31414098C35C67A22A4073A6 /* iOSPermissions.swift */,
 				A97F0623D0DEA78E7F2C0782 /* Share.swift */,
+				41A05F765502C37E94B1E43F /* SnapshotPrivacy.swift */,
 			);
 			path = Support;
 			sourceTree = "<group>";
@@ -326,6 +329,7 @@
 				055AF4301D6087602C0E9E55 /* Settings.swift in Sources */,
 				AEE225B5BB650F8D8956747F /* SettingsView.swift in Sources */,
 				1146C0D4C004F1FA2C753284 /* Share.swift in Sources */,
+				2F93D6B5016D369EB4925898 /* SnapshotPrivacy.swift in Sources */,
 				1B4BD321DCBB391B38F5B66D /* SpeechRecognizer.swift in Sources */,
 				F25C76C206C3ABC8D27CBA6C /* Theme.swift in Sources */,
 				969181261A61E42C1DC5AEC6 /* WaveformView.swift in Sources */,
