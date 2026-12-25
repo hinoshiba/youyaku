@@ -55,6 +55,49 @@ enum Sanitizer {
         }
     }
 
+    /// 最初の本文はすぐに表示する。次の描画までに複数のトークンが
+    /// 届いても、画面用の文字列は一度しか作らない。
+    @MainActor
+    final class Preview {
+        private var output = Stream()
+        private let publish: (String) -> Void
+        private let interval: Duration
+        private var nextUpdate = ContinuousClock.now
+        private var pending: Task<Void, Never>?
+
+        init(interval: Duration = .milliseconds(16), publish: @escaping (String) -> Void) {
+            self.interval = interval
+            self.publish = publish
+        }
+
+        var cleaned: String { output.cleaned }
+
+        func append(_ token: String) {
+            guard output.append(token), pending == nil else { return }
+            if ContinuousClock.now >= nextUpdate {
+                show()
+            } else {
+                // 次のトークンが来なくても最後の差分を表示する。
+                pending = Task { [weak self, nextUpdate] in
+                    try? await Task.sleep(until: nextUpdate, clock: .continuous)
+                    guard !Task.isCancelled else { return }
+                    self?.show()
+                }
+            }
+        }
+
+        private func show() {
+            pending = nil
+            nextUpdate = ContinuousClock.now.advanced(by: interval)
+            publish(output.visible)
+        }
+
+        func cancel() {
+            pending?.cancel()
+            pending = nil
+        }
+    }
+
     static func visible(_ raw: String) -> String {
         guard raw.utf8.contains(UInt8(ascii: "<")) else { return raw }
         var stream = Stream()

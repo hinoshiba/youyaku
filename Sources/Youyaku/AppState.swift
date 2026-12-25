@@ -317,11 +317,18 @@ final class AppState: ObservableObject {
             guard let self else { return }
             do {
                 // 思考モデル(qwen3 等)の <think> ブロックはストリーミング中も隠す
-                var output = Sanitizer.Stream()
+                let request = self.refineTask
+                let output = Sanitizer.Preview { [weak self] text in
+                    // 同じ履歴で再試行しても、前の整形の表示は戻さない。
+                    guard let self, self.refineTask == request, request?.isCancelled == false,
+                          self.sessionHistoryID == historyID, self.phase == .refining else { return }
+                    self.refined = text
+                }
+                defer { output.cancel() }
                 for try await token in stream {
                     try Task.checkCancellation()
                     guard self.sessionHistoryID == historyID, self.phase == .refining else { return }
-                    if output.append(token) { self.refined = output.visible }
+                    output.append(token)
                 }
                 // キャンセル済み・セッション終了済みなら結果を適用しない(誤貼り付け防止)
                 try Task.checkCancellation()

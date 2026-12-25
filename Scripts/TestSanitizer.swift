@@ -22,7 +22,46 @@ struct TestSanitizer {
         }
     }
 
-    static func main() {
+    @MainActor
+    private static func checkPreview() async throws {
+        // A burst builds the final text even if the preview has only been drawn once.
+        var shown: [String] = []
+        let burst = Sanitizer.Preview(interval: .seconds(60)) { shown.append($0) }
+        burst.append("<think>hidden")
+        precondition(shown.isEmpty)
+        burst.append("</think>先頭")
+        precondition(shown == ["先頭"])
+        for _ in 0..<1_536 { burst.append("本文") }
+        precondition(shown == ["先頭"])
+        precondition(burst.cleaned == "先頭" + String(repeating: "本文", count: 1_536))
+        burst.cancel()
+
+        // A paused generator needs a trailing update even without another token.
+        var latest: [String] = []
+        let paused = Sanitizer.Preview { latest.append($0) }
+        paused.append("始")
+        paused.append("<thi")
+        paused.append("nk>非表示</think>終")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while latest.last != "始終" && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        precondition(latest.first == "始" && latest.last == "始終")
+        precondition(!latest.contains { $0.contains("非表示") })
+        paused.cancel()
+
+        var canceled: [String] = []
+        let stopped = Sanitizer.Preview(interval: .milliseconds(100)) { canceled.append($0) }
+        stopped.append("first")
+        stopped.append(" discarded")
+        stopped.cancel()
+        try await Task.sleep(for: .milliseconds(150))
+        precondition(canceled == ["first"])
+    }
+
+    @MainActor
+    static func main() async throws {
+        try await checkPreview()
         let cases = [
             ("", ""),
             ("未完<think>hidden", "未完"),
