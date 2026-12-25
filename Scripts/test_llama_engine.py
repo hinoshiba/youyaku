@@ -30,7 +30,7 @@ def align(data):
     return data + bytes(-len(data) % 32)
 
 
-def write_model(path, piece, split=False):
+def write_model(path, piece, split=False, template=None):
     """One layer with zero attention and feed-forward weights. No trained data."""
     width = 32
     vocab = ["<unk>", "<s>", "</s>"] + [f"<0x{v:02X}>" for v in range(256)] + ["▁", piece]
@@ -54,6 +54,9 @@ def write_model(path, piece, split=False):
         "tokenizer.ggml.bos_token_id": (4, u32(1)),
         "tokenizer.ggml.eos_token_id": (4, u32(2)),
     }
+
+    if template is not None:
+        metadata["tokenizer.chat_template"] = (8, string(template))
 
     # Greedy sampling repeats either the last vocabulary entry or the three
     # byte tokens encoding 青. Each embedding selects the next output column.
@@ -94,6 +97,7 @@ def main():
         for size in (1, 511, 512, 513, 65536, 65537):
             write_model(work / f"{size}.gguf", "a" * size)
         write_model(work / "replacement.gguf", "b")
+        write_model(work / "chatml.gguf", "a", template="chatml")
         write_model(work / "long.gguf", "き" * 181)
         write_model(work / "split.gguf", "unused", split=True)
         binary = work / "test-llama"
