@@ -7,6 +7,12 @@ struct HistoryEntry: Identifiable, Codable, Hashable {
     var refined: String
     var mode: RefineMode
     var model: String
+
+    fileprivate func matches(_ other: HistoryEntry) -> Bool {
+        id == other.id && date == other.date && mode == other.mode &&
+            raw.utf8.elementsEqual(other.raw.utf8) && refined.utf8.elementsEqual(other.refined.utf8) &&
+            model.utf8.elementsEqual(other.model.utf8)
+    }
 }
 
 /// A search belongs to one view. Cache positions only so deleting a transcript
@@ -41,7 +47,7 @@ struct HistorySearch {
 @MainActor
 final class HistoryStore: ObservableObject {
     enum StorageIssue: Equatable {
-        case unreadable, unsaved, deletionFailed(Set<UUID>)
+        case unreadable, unsaved, conflict, deletionFailed(Set<UUID>)
 
         var isDeletion: Bool {
             if case .deletionFailed = self { return true }
@@ -53,6 +59,9 @@ final class HistoryStore: ObservableObject {
             case .unreadable:
                 return tr("以前の履歴を読み込めません。新しい履歴はメモリ内にのみ残っています。",
                           "Saved history is unavailable. New entries are only in memory.")
+            case .conflict:
+                return tr("同じ履歴がほかで変更されました。未保存の内容をコピーしてからアプリを開き直してください。",
+                          "The same entry changed elsewhere. Copy your unsaved text before reopening the app.")
             case .unsaved:
                 return tr("履歴の変更を保存できませんでした。", "Could not save history changes.")
             case .deletionFailed:
@@ -70,6 +79,8 @@ final class HistoryStore: ObservableObject {
     @Published private(set) var storageIssue: StorageIssue?
     private let file: LocalJSONFile
     private static let cap = 300
+    // Copy-on-write shares storage with entries until the next local edit.
+    private var savedEntries: [HistoryEntry] = []
 
     init(directory: URL = SettingsStore.directory) {
         file = LocalJSONFile(url: directory.appendingPathComponent("history.json"))
@@ -79,6 +90,7 @@ final class HistoryStore: ObservableObject {
     private func load() {
         do {
             let saved = try file.load([HistoryEntry].self) ?? []
+            savedEntries = saved
             // Pending entries were created in this session while the file was
             // inaccessible. Merge once, keeping their IDs for later refinements.
             let hasPending = !entries.isEmpty
@@ -97,7 +109,7 @@ final class HistoryStore: ObservableObject {
     func retry() {
         switch storageIssue {
         case .unreadable: load()
-        case .unsaved: save()
+        case .unsaved, .conflict: save()
         case .deletionFailed(let ids): delete(ids: ids)
         case nil: break
         }
@@ -123,7 +135,7 @@ final class HistoryStore: ObservableObject {
         // equivalent strings. A previous save failure must still be retried.
         if entry.mode == mode, entry.model.utf8.elementsEqual(model.utf8),
            entry.refined.utf8.elementsEqual(refined.utf8) {
-            if storageIssue == .unsaved || storageIssue == .unreadable { retry() }
+            if let storageIssue, !storageIssue.isDeletion { retry() }
             return
         }
         entry.refined = refined
@@ -165,8 +177,7 @@ final class HistoryStore: ObservableObject {
         }
         // Keep the current list until durable storage accepts the deletion.
         do {
-            try file.write(JSONEncoder().encode(remaining))
-            entries = remaining
+            entries = try persist(remaining, removing: ids) ?? remaining
             if storageIssue != nil { storageIssue = nil }
         } catch {
             storageIssue = .deletionFailed(ids)
@@ -177,14 +188,68 @@ final class HistoryStore: ObservableObject {
         delete(ids: Set(entries.map(\.id)))
     }
 
+    private func persist(_ proposal: [HistoryEntry], removing ids: Set<UUID> = []) throws -> [HistoryEntry]? {
+        var reconciled: [HistoryEntry]?
+        let encoder = JSONEncoder()
+        try file.write(encoder.encode(proposal)) { [savedEntries] data in
+            let current = try data.map { try JSONDecoder().decode([HistoryEntry].self, from: $0) } ?? []
+            let merged = try Self.reconcile(saved: savedEntries, proposed: proposal, current: current, removing: ids)
+            reconciled = merged
+            return try encoder.encode(merged)
+        }
+        savedEntries = reconciled ?? proposal
+        return reconciled
+    }
+
+    private static func reconcile(saved: [HistoryEntry], proposed: [HistoryEntry], current: [HistoryEntry],
+                                  removing ids: Set<UUID>) throws -> [HistoryEntry] {
+        func index(_ entries: [HistoryEntry]) throws -> [UUID: HistoryEntry] {
+            var result: [UUID: HistoryEntry] = [:]
+            for entry in entries {
+                guard result.updateValue(entry, forKey: entry.id) == nil else { throw LocalJSONFile.Conflict() }
+            }
+            return result
+        }
+
+        let base = try index(saved)
+        guard Set(proposed.map(\.id)).count == proposed.count else { throw LocalJSONFile.Conflict() }
+        var remaining = try index(current)
+        // Clear only the IDs the user confirmed, never an unseen new recording.
+        for id in ids { remaining[id] = nil }
+        var inserted = false
+        var resumed = false
+        for change in proposed {
+            if let original = base[change.id] {
+                guard !change.matches(original) else { continue }
+                // A late refinement must not recreate a recording deleted elsewhere.
+                guard let latest = remaining[change.id] else { continue }
+                guard latest.matches(original) || latest.matches(change) else { throw LocalJSONFile.Conflict() }
+                if change.date != original.date { resumed = true }
+            } else {
+                guard remaining[change.id] == nil else { throw LocalJSONFile.Conflict() }
+                inserted = true
+            }
+            remaining[change.id] = change
+        }
+        var result = proposed.filter { base[$0.id] == nil }
+        result += current.compactMap { remaining[$0.id] }
+        if inserted || resumed {
+            result.sort { $0.date > $1.date }
+        }
+        if inserted && result.count > cap { result.removeLast(result.count - cap) }
+        return result
+    }
+
     private func save() {
         if storageIssue == .unreadable {
             load()
             return
         }
         do {
-            try file.write(JSONEncoder().encode(entries))
-            if storageIssue == .unsaved { storageIssue = nil }
+            if let merged = try persist(entries) { entries = merged }
+            if storageIssue == .unsaved || storageIssue == .conflict { storageIssue = nil }
+        } catch is LocalJSONFile.Conflict {
+            if storageIssue != .conflict { storageIssue = .conflict }
         } catch {
             if storageIssue != .unsaved { storageIssue = .unsaved }
         }
