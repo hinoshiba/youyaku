@@ -38,10 +38,10 @@ final class SpeechRecognizer: ObservableObject {
     private var lastVoiceAt = Date()
     private var autoStopTimer: Timer?
 
-    // マイクのタップコールバック(オーディオスレッド)と共有するリクエスト参照。
-    // MainActor プロパティを直接読まず、ロック越しに受け渡す
-    private let tapLock = NSLock()
-    private nonisolated(unsafe) var tapRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var inputTap: SpeechInputTap?
+    #if os(iOS)
+    private var sessionActive = false
+    #endif
 
     // 長文ディクテーション対応:
     // SFSpeechRecognizer は発話の区切りで文字起こしを確定し、以降の formattedString は
@@ -62,7 +62,7 @@ final class SpeechRecognizer: ObservableObject {
     private var restartsWithoutProgress = 0   // エラー連発時の無限再開を防ぐ
     private var segmentTimer: Timer?          // 無音での能動的区切り + 監視(下記)
     private var taskStartedAt = Date()        // 現在の認識タスクの開始時刻
-    private var isReconfiguring = false        // オーディオ再構築中(通知の連鎖を防ぐ)
+    private var reconfigurationWork: DispatchWorkItem?
 
     private static let segmentSilence: TimeInterval = 1.6
     // 声は入っているのに認識結果が止まっている(タスクの無音死)とみなすまでの時間
@@ -127,6 +127,8 @@ final class SpeechRecognizer: ObservableObject {
     /// その続きとして認識を再開する(中断からの再開機能)
     func start(_ config: Config, resumingFrom: String = "") throws {
         guard !isRunning else { return }
+        // Resolve any pending final result before installing another task.
+        if finishContinuation != nil { cancel() }
 
         guard let rec = SFSpeechRecognizer(locale: config.locale), rec.isAvailable else {
             #if os(iOS)
@@ -135,7 +137,6 @@ final class SpeechRecognizer: ObservableObject {
             throw YouyakuError(tr("音声認識を利用できません。システム設定 > キーボード > 音声入力 で言語を追加してください。", "Speech recognition is unavailable. Add the language in System Settings > Keyboard > Dictation."))
             #endif
         }
-        recognizer = rec
 
         // プライバシー方針: 「音声を外部に送信しない」という表明と実装を一致させる。
         // iOS: 常にオンデバイス認識のみ。非対応の言語・端末ではフォールバックせずエラーにする。
@@ -151,6 +152,7 @@ final class SpeechRecognizer: ObservableObject {
         }
         #endif
 
+        recognizer = rec
         activeConfig = config
         // 再開時は既存の文字起こしを確定済みテキストとして引き継ぐ
         committedText = resumingFrom.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -164,9 +166,14 @@ final class SpeechRecognizer: ObservableObject {
         restartsWithoutProgress = 0
         let req = makeRequest(config, recognizer: rec)
         request = req
-        setTapRequest(req)
 
-        try startAudio()
+        do {
+            try startAudio(with: req)
+        } catch {
+            // This includes failures after the iOS recording session activated.
+            cancel()
+            throw error
+        }
 
         isRunning = true
         startTask()
@@ -175,13 +182,17 @@ final class SpeechRecognizer: ObservableObject {
     }
 
     // マイク入力のタップを張り、オーディオエンジンを開始する
-    private func startAudio() throws {
+    private func startAudio(with request: SFSpeechAudioBufferRecognitionRequest) throws {
         #if os(iOS)
         // iOS では録音の前にオーディオセッションを構成する必要がある。
-        // .allowBluetooth: AirPods 等の Bluetooth ヘッドセットを入力ルートとして許可する
         let session = AVAudioSession.sharedInstance()
+        #if compiler(>=6.2)
+        try session.setCategory(.record, mode: .measurement, options: [.duckOthers, .allowBluetoothHFP])
+        #else
         try session.setCategory(.record, mode: .measurement, options: [.duckOthers, .allowBluetooth])
-        try session.setActive(true, options: .notifyOthersOnDeactivation)
+        #endif
+        try session.setActive(true)
+        sessionActive = true
         #endif
         #if os(macOS)
         // 指定されたマイクを AUHAL に設定する(nil ならシステム標準のまま)。
@@ -190,25 +201,23 @@ final class SpeechRecognizer: ObservableObject {
         #endif
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0 else {
+        guard format.sampleRate.isFinite, format.sampleRate > 0, format.channelCount > 0 else {
             throw YouyakuError(tr("マイク入力を取得できません。入力デバイスを確認してください。", "Could not capture microphone input. Check your input device."))
         }
-        input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            guard let self else { return }
-            self.tapLock.lock()
-            let req = self.tapRequest
-            self.tapLock.unlock()
-            req?.append(buffer)
-            let rms = Self.rms(buffer)
-            Task { @MainActor [weak self] in self?.updateLevel(rms) }
+        let tap = SpeechInputTap(request)
+        inputTap = tap
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable [weak self] buffer, _ in
+            guard let rms = tap.append(buffer) else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.inputTap === tap else { return }
+                self.updateLevel(rms)
+            }
         }
 
         engine.prepare()
         do {
             try engine.start()
         } catch {
-            input.removeTap(onBus: 0)
             throw YouyakuError(tr("オーディオエンジンを開始できません: \(error.localizedDescription)", "Could not start the audio engine: \(error.localizedDescription)"))
         }
     }
@@ -216,24 +225,21 @@ final class SpeechRecognizer: ObservableObject {
     // 入出力デバイスの変更でエンジンが停止した場合、音声チェーンを組み直して録音を継続する
     private func handleAudioConfigChange() {
         // engine.start() 自体がこの通知を再発行し得るため、再構築中は無視して連鎖を防ぐ
-        guard isRunning, !isReconfiguring, let config = activeConfig, let rec = recognizer else { return }
-        isReconfiguring = true
-        defer {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self else { return }
-                self.isReconfiguring = false
-                // 抑止窓の間に届いた構成変更通知は捨てられている。窓明けに
-                // エンジンが止まったままなら取りこぼしとみなし、もう一度組み直す
-                // (デバイス切替の連続通知で録音が無音のまま固まるのを防ぐ)
-                if self.isRunning, !self.engine.isRunning {
-                    self.handleAudioConfigChange()
-                }
+        guard isRunning, reconfigurationWork == nil, let config = activeConfig, let rec = recognizer else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.reconfigurationWork = nil
+            // Recheck once for changes coalesced during the rebuild.
+            if self.isRunning, !self.engine.isRunning {
+                self.handleAudioConfigChange()
             }
         }
+        reconfigurationWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
 
         commitLiveSegment()
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
+        removeInputTap()
+        taskGeneration += 1
 
         // 先に新リクエストへ切り替えてからエンジンを再開する
         // (新エンジンの音声が古いリクエストへ流れ込んで取りこぼすのを防ぐ)
@@ -241,17 +247,20 @@ final class SpeechRecognizer: ObservableObject {
         task = nil
         let newRequest = makeRequest(config, recognizer: rec)
         request = newRequest
-        setTapRequest(newRequest)
         liveSegment = ""
         lastCommitted = ""
         lastCommittedAt = .distantPast
         lastPartialChangeAt = Date()
 
         do {
-            try startAudio()
+            try startAudio(with: newRequest)
             startTask()
         } catch {
-            // 新しい入力デバイスが使えない場合はセッションを正常終了して内容を保全する
+            // The retired task must not overwrite the preserved transcript.
+            stopAudio()
+            activeConfig = nil
+            request = nil
+            recognizer = nil
             onAutoStop?(.recognitionFailure)
         }
     }
@@ -288,10 +297,12 @@ final class SpeechRecognizer: ObservableObject {
         }
     }
 
-    private nonisolated func setTapRequest(_ req: SFSpeechAudioBufferRecognitionRequest?) {
-        tapLock.lock()
-        tapRequest = req
-        tapLock.unlock()
+    private func removeInputTap() {
+        guard let tap = inputTap else { return }
+        tap.invalidate()
+        inputTap = nil
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
     }
 
     #if os(macOS)
@@ -325,7 +336,7 @@ final class SpeechRecognizer: ObservableObject {
         // 先に新リクエストへ切り替えてから旧タスクを止める(バッファの取りこぼし防止)
         let newRequest = makeRequest(config, recognizer: rec)
         request = newRequest
-        setTapRequest(newRequest)
+        inputTap?.rotate(to: newRequest)
         task?.cancel()
         task = nil
         liveSegment = ""            // 新タスクの formattedString は最初から始まる
@@ -395,6 +406,8 @@ final class SpeechRecognizer: ObservableObject {
         guard isRunning else { return bestTranscript }
         isRunning = false
         stopAudio()
+        // A failed route change already committed the text and retired its task.
+        guard task != nil else { return bestTranscript }
         request?.endAudio()
 
         return await withCheckedContinuation { continuation in
@@ -402,8 +415,10 @@ final class SpeechRecognizer: ObservableObject {
             // 最終結果が来ない場合のフォールバック。
             // finish() で必ずキャンセルする(遅れて発火すると次のセッションの
             // request/task を破壊して録音が無音になるため)
+            let generation = taskGeneration
             let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
+                guard let self, self.taskGeneration == generation, self.finishContinuation != nil else { return }
+                self.task?.cancel()
                 self.finish(with: self.bestTranscript)
             }
             stopFallbackWork = work
@@ -420,8 +435,12 @@ final class SpeechRecognizer: ObservableObject {
         finish(with: bestTranscript)   // stop() 待ちがあれば解決する
         task = nil
         request = nil
+        activeConfig = nil
+        recognizer = nil
+        committedText = ""
+        lastCommitted = ""
+        bestTranscript = ""
         partial = ""
-        level = 0
     }
 
     // MARK: - Private
@@ -431,13 +450,15 @@ final class SpeechRecognizer: ObservableObject {
         autoStopTimer = nil
         segmentTimer?.invalidate()
         segmentTimer = nil
-        engine.inputNode.removeTap(onBus: 0)
-        setTapRequest(nil)
-        engine.stop()
+        reconfigurationWork?.cancel()
+        reconfigurationWork = nil
+        removeInputTap()
         level = 0
         #if os(iOS)
-        // 他アプリの音声を元に戻すため、録音セッションを解除する
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if sessionActive {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            sessionActive = false
+        }
         #endif
     }
 
@@ -445,15 +466,7 @@ final class SpeechRecognizer: ObservableObject {
     // 利用者向けの案内を通知する。stop()/cancel() と違い、明確なエラー文言を UI へ渡す。
     private func reportUnavailable(_ message: String) {
         guard isRunning else { return }
-        isRunning = false
-        taskGeneration += 1   // これ以降の遅延コールバックを無視
-        stopAudio()
-        task?.cancel()
-        task = nil
-        request = nil
-        partial = ""
-        level = 0
-        finish(with: bestTranscript)   // stop() 待ちがあれば解決する
+        cancel()
         onUnavailable?(message)
     }
 
@@ -583,6 +596,9 @@ final class SpeechRecognizer: ObservableObject {
             return
         }
         finishContinuation = nil
+        taskGeneration += 1
+        activeConfig = nil
+        recognizer = nil
         task = nil
         request = nil
         continuation.resume(returning: text)
@@ -590,10 +606,9 @@ final class SpeechRecognizer: ObservableObject {
 
     private func updateLevel(_ rms: Float) {
         guard isRunning else { return }
-        let db = 20 * log10(max(rms, 0.000_01))
-        let norm = CGFloat(min(max((db + 55) / 55, 0), 1))
+        let norm = SpeechInputTap.normalizedLevel(rms)
         level = level * 0.6 + norm * 0.4
-        if norm > 0.3 {
+        if norm > SpeechInputTap.voiceThreshold {
             lastVoiceAt = Date()
         }
     }
@@ -610,16 +625,5 @@ final class SpeechRecognizer: ObservableObject {
                 }
             }
         }
-    }
-
-    private nonisolated static func rms(_ buffer: AVAudioPCMBuffer) -> Float {
-        guard let data = buffer.floatChannelData?[0] else { return 0 }
-        let n = Int(buffer.frameLength)
-        guard n > 0 else { return 0 }
-        var sum: Float = 0
-        for i in 0..<n {
-            sum += data[i] * data[i]
-        }
-        return sqrt(sum / Float(n))
     }
 }

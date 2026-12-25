@@ -65,6 +65,10 @@ jobs:
         run: |
           swiftc Sources/Youyaku/Support/{L10n,Paster}.swift Scripts/TestPasteDelivery.swift -o "$RUNNER_TEMP/test-paste"
           "$RUNNER_TEMP/test-paste"
+      - name: Check audio input isolation with synthetic buffers
+        run: |
+          swiftc Sources/Youyaku/Speech/SpeechInputTap.swift Scripts/TestSpeechInputTap.swift -o "$RUNNER_TEMP/test-input"
+          "$RUNNER_TEMP/test-input"
       - name: Test output cleanup without a model
         run: |
           swiftc Sources/Youyaku/LLM/Sanitizer.swift Scripts/TestSanitizer.swift -o "$RUNNER_TEMP/test-sanitizer"

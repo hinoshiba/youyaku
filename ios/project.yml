@@ -79,6 +79,7 @@ targets:
       - path: ../Sources/Youyaku/LLM/BuiltinCatalog.swift
       - path: ../Sources/Youyaku/LLM/ModelStore.swift
       - path: ../Sources/Youyaku/Speech/SpeechRecognizer.swift
+      - path: ../Sources/Youyaku/Speech/SpeechInputTap.swift
       - path: ../Sources/Youyaku/Speech/RecordingTransition.swift
       - path: ../Sources/Youyaku/Support/L10n.swift
       - path: ../Sources/Youyaku/Support/Theme.swift
