@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Combine
 
 // The host may be local or a server the user configured explicitly. API
 // requests, including a transcript or a model deletion, stay on that origin.
@@ -51,6 +52,9 @@ private final class OllamaTransport: NSObject, URLSessionTaskDelegate {
 }
 
 struct InstalledModel: Identifiable, Hashable {
+    // The opaque generation identifies the server that supplied this row.
+    // Avoid carrying an endpoint or its credentials into the view.
+    fileprivate let hostGeneration: UUID
     var name: String
     var size: Int64
     var parameterSize: String?
@@ -90,6 +94,10 @@ final class OllamaClient: ObservableObject {
     @Published private(set) var lastError: String?
 
     private let settings: SettingsStore
+    private var hostObservation: AnyCancellable?
+    private var hostGeneration = UUID()
+    private var versionRequest: UUID?
+    private var listRequest: UUID?
     private var pullTasks: [String: Task<Void, Never>] = [:]
     // キャンセル直後に同名モデルを再ダウンロードした際、旧タスクの後始末が
     // 新タスクの進捗・追跡を消してしまわないよう、世代トークンで区別する
@@ -97,10 +105,34 @@ final class OllamaClient: ObservableObject {
 
     init(settings: SettingsStore) {
         self.settings = settings
+        // @Published supplies the incoming value before SettingsStore installs it.
+        // Never start requests from this observer while the user is editing the field.
+        hostObservation = settings.$value
+            .map { Self.host(in: $0) }
+            .removeDuplicates { $0.utf8.elementsEqual($1.utf8) }
+            .dropFirst()
+            .sink { [weak self] _ in self?.invalidateHost() }
+    }
+
+    private static func host(in settings: AppSettings) -> String {
+        settings.ollamaHost.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func invalidateHost() {
+        hostGeneration = UUID()
+        versionRequest = nil
+        listRequest = nil
+        for task in pullTasks.values { task.cancel() }
+        pullTasks.removeAll()
+        pullGenerations.removeAll()
+        if !pulls.isEmpty { pulls = [:] }
+        if !installed.isEmpty { installed = [] }
+        if status != .unknown { status = .unknown }
+        if lastError != nil { lastError = nil }
     }
 
     private func endpoint(_ action: String) throws -> URL {
-        let configured = settings.value.ollamaHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let configured = Self.host(in: settings.value)
         guard let url = URL(string: configured), OllamaOrigin(url) != nil else {
             throw YouyakuError(tr("Ollama ホストの URL を確認してください", "Check the Ollama host URL"))
         }
@@ -110,28 +142,41 @@ final class OllamaClient: ObservableObject {
     // MARK: - 状態検出
 
     func refresh() async {
+        guard !Task.isCancelled else { return }
+        let request = UUID()
+        versionRequest = request
         do {
             var req = URLRequest(url: try endpoint("version"))
             req.timeoutInterval = 3
             let data = try await OllamaTransport.data(for: req)
+            guard versionRequest == request, !Task.isCancelled else { return }
             let version = (try? JSONDecoder().decode(VersionResponse.self, from: data))?.version ?? "?"
-            status = .running(version: version)
-            lastError = nil
+            let running = Status.running(version: version)
+            if status != running { status = running }
+            if lastError != nil { lastError = nil }
             await refreshModels()
         } catch {
-            installed = []
-            status = Self.findInstallation() != nil ? .installedNotRunning : .notInstalled
+            guard versionRequest == request, !Task.isCancelled else { return }
+            listRequest = nil
+            if !installed.isEmpty { installed = [] }
+            let unavailable: Status = Self.findInstallation() != nil ? .installedNotRunning : .notInstalled
+            if status != unavailable { status = unavailable }
         }
     }
 
     func refreshModels() async {
+        guard !Task.isCancelled else { return }
+        let request = UUID()
+        listRequest = request
         do {
             var req = URLRequest(url: try endpoint("tags"))
             req.timeoutInterval = 5
             let data = try await OllamaTransport.data(for: req)
+            guard listRequest == request, !Task.isCancelled else { return }
             let tags = try JSONDecoder().decode(TagsResponse.self, from: data)
-            installed = tags.models.map {
+            let models = tags.models.map {
                 InstalledModel(
+                    hostGeneration: hostGeneration,
                     name: $0.name,
                     size: $0.size,
                     parameterSize: $0.details?.parameter_size,
@@ -139,8 +184,12 @@ final class OllamaClient: ObservableObject {
                 )
             }
             .sorted { $0.name < $1.name }
+            if installed != models { installed = models }
         } catch {
-            // サーバー停止中など。状態は refresh() 側で扱う
+            guard listRequest == request, !Task.isCancelled else { return }
+            // A list refresh may follow a successful pull. Retire stale rows
+            // without overwriting the result of the operation that triggered it.
+            if !installed.isEmpty { installed = [] }
         }
     }
 
@@ -164,7 +213,8 @@ final class OllamaClient: ObservableObject {
 
     /// Ollama サーバーの起動を試み、起動を待つ
     func startServer() async -> Bool {
-        guard let installation = Self.findInstallation() else { return false }
+        guard !Task.isCancelled, let installation = Self.findInstallation() else { return false }
+        let startingHost = hostGeneration
         switch installation {
         case .app(let url):
             NSWorkspace.shared.open(url)
@@ -176,8 +226,11 @@ final class OllamaClient: ObservableObject {
         }
         // 最大 15 秒ポーリング
         for _ in 0..<30 {
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            do { try await Task.sleep(nanoseconds: 500_000_000) }
+            catch { return false }
+            guard startingHost == hostGeneration else { return false }
             await refresh()
+            guard startingHost == hostGeneration, !Task.isCancelled else { return false }
             if status.isRunning { return true }
         }
         return status.isRunning
@@ -224,6 +277,7 @@ final class OllamaClient: ObservableObject {
                     return status == "success"
                 }
                 try Task.checkCancellation()
+                guard self.pullGenerations[name] == generation else { return }
                 await self.refreshModels()
             } catch is CancellationError {
                 // ユーザーによるキャンセル
@@ -248,7 +302,12 @@ final class OllamaClient: ObservableObject {
         pullGenerations[name] = nil
     }
 
-    func delete(_ name: String) async {
+    func delete(_ model: InstalledModel) async {
+        // A button callback can outlive its row, even after switching back to
+        // the original endpoint. Never resolve an old selection by name alone.
+        guard !Task.isCancelled, model.hostGeneration == hostGeneration,
+              installed.contains(model) else { return }
+        let name = model.name
         do {
             var req = URLRequest(url: try endpoint("delete"))
             req.httpMethod = "DELETE"
@@ -256,8 +315,10 @@ final class OllamaClient: ObservableObject {
             // 旧 API は "name"、新 API は "model" を受け取るため両方送る
             req.httpBody = try JSONSerialization.data(withJSONObject: ["name": name, "model": name])
             _ = try await OllamaTransport.data(for: req)
+            guard model.hostGeneration == hostGeneration else { return }
             await refreshModels()
         } catch {
+            guard model.hostGeneration == hostGeneration, !Task.isCancelled else { return }
             lastError = tr("\(name) の削除に失敗: \(error.localizedDescription)", "Failed to delete \(name): \(error.localizedDescription)")
         }
     }
