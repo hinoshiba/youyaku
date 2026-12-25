@@ -34,5 +34,45 @@ enum TestLlamaEngine {
             precondition(next == "aaaaa")
         }
         print("Local inference passed for split UTF-8, resized pieces and error recovery")
+
+        // Replace the file without changing the path or byte count. The next
+        // request must use the new contents and deletion must retire the model.
+        let original = try Data(contentsOf: root.appendingPathComponent("1.gguf"))
+        let replacement = try Data(contentsOf: root.appendingPathComponent("replacement.gguf"))
+        precondition(original.count == replacement.count)
+        let working = root.appendingPathComponent("working.gguf")
+        try original.write(to: working, options: .atomic)
+        let first = try await generate("working")
+        precondition(first == "aaaaa")
+        try replacement.write(to: working, options: .atomic)
+        let changed = try await generate("working")
+        precondition(changed == "bbbbb")
+        try FileManager.default.removeItem(at: working)
+        do {
+            _ = try await generate("working")
+            preconditionFailure("A deleted model must not serve another request")
+        } catch is YouyakuError {
+            try original.write(to: working, options: .atomic)
+        }
+
+        // Cancel a reader during generation, then use the same engine again.
+        let interrupted = Task {
+            var prefix = ""
+            do {
+                for try await piece in engine.chatStream(
+                    modelPath: working.path, system: "", user: "入力", temperature: 0
+                ) {
+                    try Task.checkCancellation()
+                    prefix += piece
+                    if prefix == "aa" { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+            } catch is CancellationError {}
+            return prefix
+        }
+        let prefix = try await interrupted.value
+        precondition(prefix == "aa")
+        let recovered = try await generate("working")
+        precondition(recovered == "aaaaa")
+        print("Local inference passed for file replacement, deletion, cancellation and recovery")
     }
 }

@@ -93,6 +93,7 @@ def main():
         work = Path(directory)
         for size in (1, 511, 512, 513, 65536, 65537):
             write_model(work / f"{size}.gguf", "a" * size)
+        write_model(work / "replacement.gguf", "b")
         write_model(work / "long.gguf", "き" * 181)
         write_model(work / "split.gguf", "unused", split=True)
         binary = work / "test-llama"
