@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Combine
+import os
 
 // The host may be local or a server the user configured explicitly. API
 // requests, including a transcript or a model deletion, stay on that origin.
@@ -42,12 +43,76 @@ private final class OllamaTransport: NSObject, URLSessionTaskDelegate {
         return request
     }
 
-    static func data(for request: URLRequest) async throws -> Data {
-        let (data, response) = try await session.data(for: request)
+    // Deletion is acknowledged by the HTTP status. No response entity is
+    // needed, and buffering a proxy's error page cannot help the caller.
+    static func confirmDeletion(for request: URLRequest) async throws {
+        let (bytes, response) = try await session.bytes(for: request)
+        bytes.task.cancel()
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
         }
-        return data
+    }
+
+    // Each read owns one task and publishes only a complete, bounded body.
+    // Redirect decisions still belong to the shared session delegate.
+    final class MetadataRequest: NSObject, URLSessionDataDelegate {
+        private let limit: Int
+        private let pipe = AsyncThrowingStream<Data, Error>.makeStream()
+        private let body = OSAllocatedUnfairLock(initialState: Data())
+        @MainActor private weak var task: URLSessionDataTask?
+
+        init(limit: Int) { self.limit = limit }
+
+        @MainActor func cancel() { task?.cancel() }
+
+        @MainActor func data(for request: URLRequest) async throws -> Data {
+            try Task.checkCancellation()
+            let task = session.dataTask(with: request)
+            self.task = task
+            task.delegate = self
+            task.resume()
+            defer { task.cancel() }
+            for try await data in pipe.stream {
+                try Task.checkCancellation()
+                return data
+            }
+            throw CancellationError()
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse) async -> URLSession.ResponseDisposition {
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                pipe.continuation.finish(throwing: URLError(.badServerResponse))
+                return .cancel
+            }
+            guard response.expectedContentLength <= limit else {
+                pipe.continuation.finish(throwing: URLError(.dataLengthExceedsMaximum))
+                return .cancel
+            }
+            return .allow
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            // Content-Length may be absent or describe compressed bytes.
+            let appended = body.withLock { buffer in
+                guard data.count <= limit - buffer.count else { return false }
+                buffer.append(data)
+                return true
+            }
+            if !appended {
+                pipe.continuation.finish(throwing: URLError(.dataLengthExceedsMaximum))
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error {
+                pipe.continuation.finish(throwing: error)
+            } else {
+                pipe.continuation.yield(body.withLock { $0 })
+                pipe.continuation.finish()
+            }
+        }
     }
 }
 
@@ -96,8 +161,12 @@ final class OllamaClient: ObservableObject {
     private let settings: SettingsStore
     private var hostObservation: AnyCancellable?
     private var hostGeneration = UUID()
-    private var versionRequest: UUID?
-    private var listRequest: UUID?
+    private var versionRequest: OllamaTransport.MetadataRequest? {
+        willSet { versionRequest?.cancel() }
+    }
+    private var listRequest: OllamaTransport.MetadataRequest? {
+        willSet { listRequest?.cancel() }
+    }
     private var pullTasks: [String: Task<Void, Never>] = [:]
     // キャンセル直後に同名モデルを再ダウンロードした際、旧タスクの後始末が
     // 新タスクの進捗・追跡を消してしまわないよう、世代トークンで区別する
@@ -143,20 +212,21 @@ final class OllamaClient: ObservableObject {
 
     func refresh() async {
         guard !Task.isCancelled else { return }
-        let request = UUID()
+        let request = OllamaTransport.MetadataRequest(limit: 64 * 1024)
         versionRequest = request
+        defer { if versionRequest === request { versionRequest = nil } }
         do {
             var req = URLRequest(url: try endpoint("version"))
             req.timeoutInterval = 3
-            let data = try await OllamaTransport.data(for: req)
-            guard versionRequest == request, !Task.isCancelled else { return }
+            let data = try await request.data(for: req)
+            guard versionRequest === request, !Task.isCancelled else { return }
             let version = (try? JSONDecoder().decode(VersionResponse.self, from: data))?.version ?? "?"
             let running = Status.running(version: version)
             if status != running { status = running }
             if lastError != nil { lastError = nil }
             await refreshModels()
         } catch {
-            guard versionRequest == request, !Task.isCancelled else { return }
+            guard versionRequest === request, !Task.isCancelled else { return }
             listRequest = nil
             if !installed.isEmpty { installed = [] }
             let unavailable: Status = Self.findInstallation() != nil ? .installedNotRunning : .notInstalled
@@ -164,29 +234,38 @@ final class OllamaClient: ObservableObject {
         }
     }
 
+    // Decode and sort large model libraries away from the UI. Check request
+    // ownership again on the main actor before publishing the result.
+    private nonisolated static func decodeModels(_ data: Data, generation: UUID) async throws -> [InstalledModel] {
+        try Task.checkCancellation()
+        let tags = try JSONDecoder().decode(TagsResponse.self, from: data)
+        return tags.models.map {
+            InstalledModel(
+                hostGeneration: generation,
+                name: $0.name,
+                size: $0.size,
+                parameterSize: $0.details?.parameter_size,
+                quantization: $0.details?.quantization_level
+            )
+        }
+        .sorted { $0.name < $1.name }
+    }
+
     func refreshModels() async {
         guard !Task.isCancelled else { return }
-        let request = UUID()
+        let request = OllamaTransport.MetadataRequest(limit: 16 * 1024 * 1024)
         listRequest = request
+        defer { if listRequest === request { listRequest = nil } }
         do {
             var req = URLRequest(url: try endpoint("tags"))
             req.timeoutInterval = 5
-            let data = try await OllamaTransport.data(for: req)
-            guard listRequest == request, !Task.isCancelled else { return }
-            let tags = try JSONDecoder().decode(TagsResponse.self, from: data)
-            let models = tags.models.map {
-                InstalledModel(
-                    hostGeneration: hostGeneration,
-                    name: $0.name,
-                    size: $0.size,
-                    parameterSize: $0.details?.parameter_size,
-                    quantization: $0.details?.quantization_level
-                )
-            }
-            .sorted { $0.name < $1.name }
+            let data = try await request.data(for: req)
+            guard listRequest === request else { return }
+            let models = try await Self.decodeModels(data, generation: hostGeneration)
+            guard listRequest === request, !Task.isCancelled else { return }
             if installed != models { installed = models }
         } catch {
-            guard listRequest == request, !Task.isCancelled else { return }
+            guard listRequest === request, !Task.isCancelled else { return }
             // A list refresh may follow a successful pull. Retire stale rows
             // without overwriting the result of the operation that triggered it.
             if !installed.isEmpty { installed = [] }
@@ -314,7 +393,7 @@ final class OllamaClient: ObservableObject {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             // 旧 API は "name"、新 API は "model" を受け取るため両方送る
             req.httpBody = try JSONSerialization.data(withJSONObject: ["name": name, "model": name])
-            _ = try await OllamaTransport.data(for: req)
+            try await OllamaTransport.confirmDeletion(for: req)
             guard model.hostGeneration == hostGeneration else { return }
             await refreshModels()
         } catch {
