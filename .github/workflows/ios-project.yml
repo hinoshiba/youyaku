@@ -55,6 +55,8 @@ jobs:
         run: python3 -B Scripts/test_update_vendor.py
       - name: Test model downloads and retries on loopback
         run: python3 -B Scripts/test_model_downloads.py
+      - name: Test Ollama requests on isolated loopback ports
+        run: python3 -B Scripts/test_ollama_client.py
       - name: Test local history and settings recovery
         run: |
           swiftc Sources/Youyaku/Models/{HistoryStore,Settings}.swift \
