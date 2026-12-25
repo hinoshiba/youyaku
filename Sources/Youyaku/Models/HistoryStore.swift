@@ -77,6 +77,10 @@ final class HistoryStore: ObservableObject {
         didSet { revision = UUID() }
     }
     @Published private(set) var storageIssue: StorageIssue?
+    private(set) var refreshRevision = UUID()
+    // The app can resume or refine its last take. Once another writer
+    // replaces that take, its delayed callbacks no longer own the record.
+    private var lastTake: (id: UUID, retired: Bool)?
     private let file: LocalJSONFile
     private static let cap = 300
     // Copy-on-write shares storage with entries until the next local edit.
@@ -87,9 +91,9 @@ final class HistoryStore: ObservableObject {
         load()
     }
 
-    private func load() {
+    private func load(quarantineCorrupt: Bool = true) {
         do {
-            let saved = try file.load([HistoryEntry].self) ?? []
+            let saved = try file.load([HistoryEntry].self, quarantineCorrupt: quarantineCorrupt) ?? []
             savedEntries = saved
             // Pending entries were created in this session while the file was
             // inaccessible. Merge once, keeping their IDs for later refinements.
@@ -106,6 +110,52 @@ final class HistoryStore: ObservableObject {
         }
     }
 
+    /// A successful local save has no pending edits. Only then can a new
+    /// disk snapshot replace what is on screen. Keep unsaved drafts and
+    /// failed deletions available for explicit recovery.
+    func refreshIfChanged() {
+        if storageIssue == .unreadable {
+            load(quarantineCorrupt: false)
+            return
+        }
+        guard storageIssue == nil else { return }
+        do {
+            guard try !file.isCurrent() else { return }
+            let latest = try file.load([HistoryEntry].self, quarantineCorrupt: false) ?? []
+            savedEntries = latest
+            replaceVisibleEntries(latest)
+        } catch {
+            // Don't merge previously saved rows back as pending dictation
+            // on retry. The current take still belongs to the recording UI.
+            savedEntries = []
+            replaceVisibleEntries([])
+            storageIssue = .unreadable
+        }
+    }
+
+    /// Check the captured version of the row just before Copy or Share.
+    /// Never substitute a different transcript under an old button.
+    func canUse(_ displayed: HistoryEntry) -> Bool {
+        if storageIssue == nil { refreshIfChanged() }
+        guard entries.contains(where: { $0.matches(displayed) }) else { return false }
+        // The user must be able to recover unsaved text. For unchanged
+        // rows blocked behind a failed save, still require a current file.
+        if storageIssue != nil && savedEntries.contains(where: { $0.matches(displayed) }) {
+            return (try? file.isCurrent()) == true
+        }
+        return true
+    }
+
+    private func replaceVisibleEntries(_ latest: [HistoryEntry]) {
+        if let take = lastTake, !take.retired,
+           let original = entries.first(where: { $0.id == take.id }),
+           !latest.contains(where: { $0.matches(original) }) {
+            lastTake?.retired = true
+        }
+        refreshRevision = UUID()
+        entries = latest
+    }
+
     func retry() {
         switch storageIssue {
         case .unreadable: load()
@@ -119,6 +169,7 @@ final class HistoryStore: ObservableObject {
     @discardableResult
     func add(raw: String, refined: String, mode: RefineMode, model: String) -> UUID {
         let entry = HistoryEntry(raw: raw, refined: refined, mode: mode, model: model)
+        lastTake = (entry.id, false)
         var next = entries
         next.insert(entry, at: 0)
         if next.count > Self.cap { next.removeLast(next.count - Self.cap) }
@@ -127,9 +178,14 @@ final class HistoryStore: ObservableObject {
         return entry.id
     }
 
+    private func writableIndex(for id: UUID) -> Int? {
+        if let take = lastTake, take.id == id, take.retired { return nil }
+        return entries.firstIndex { $0.id == id }
+    }
+
     /// 変換完了時に、先に保存しておいた音声入力エントリへ変換結果を書き込む
     func updateRefined(id: UUID, refined: String, mode: RefineMode, model: String) {
-        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = writableIndex(for: id) else { return }
         var entry = entries[index]
         // Preserve the user's exact Unicode representation, even for canonically
         // equivalent strings. A previous save failure must still be retried.
@@ -148,7 +204,7 @@ final class HistoryStore: ObservableObject {
     /// 再開セッションの終了時に、同じエントリの音声入力を延長後の内容へ更新する。
     /// 日付を更新するので、新しい順の並びを保つため先頭へ移動する
     func updateRaw(id: UUID, raw: String) {
-        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = writableIndex(for: id) else { return }
         var next = entries
         var entry = next.remove(at: index)
         entry.raw = raw
@@ -172,12 +228,18 @@ final class HistoryStore: ObservableObject {
         if storageIssue == .unreadable {
             // Only pending entries are visible. Never clear unseen records on disk.
             entries = remaining
+            if let take = lastTake, ids.contains(take.id) { lastTake?.retired = true }
             load()
             return
         }
         // Keep the current list until durable storage accepts the deletion.
         do {
-            entries = try persist(remaining, removing: ids) ?? remaining
+            if let merged = try persist(remaining, removing: ids) {
+                replaceVisibleEntries(merged)
+            } else {
+                entries = remaining
+            }
+            if let take = lastTake, ids.contains(take.id) { lastTake?.retired = true }
             if storageIssue != nil { storageIssue = nil }
         } catch {
             storageIssue = .deletionFailed(ids)
@@ -246,7 +308,7 @@ final class HistoryStore: ObservableObject {
             return
         }
         do {
-            if let merged = try persist(entries) { entries = merged }
+            if let merged = try persist(entries) { replaceVisibleEntries(merged) }
             if storageIssue == .unsaved || storageIssue == .conflict { storageIssue = nil }
         } catch is LocalJSONFile.Conflict {
             if storageIssue != .conflict { storageIssue = .conflict }

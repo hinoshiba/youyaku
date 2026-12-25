@@ -359,7 +359,14 @@ final class LocalJSONFile {
         return (try handle.readToEnd() ?? Data(), version)
     }
 
-    func load<Value: Decodable>(_ type: Value.Type) throws -> Value? {
+    /// Compare metadata before decoding an unchanged history on every activation.
+    func isCurrent() throws -> Bool {
+        guard let directory = try openDirectory() else { return revision == nil }
+        defer { close(directory) }
+        return try current(in: directory) == revision
+    }
+
+    func load<Value: Decodable>(_ type: Value.Type, quarantineCorrupt: Bool = true) throws -> Value? {
         guard let directory = try openDirectory() else {
             revision = nil
             return nil
@@ -374,6 +381,9 @@ final class LocalJSONFile {
             revision = snapshot.revision
             return value
         } catch {
+            // A foreground check should never move a file while another
+            // version of the app may still be writing it.
+            guard quarantineCorrupt else { throw error }
             // Never quarantine a newer file that appeared while decoding.
             try withLock(directory) {
                 guard try current(in: directory) == snapshot.revision else { throw Conflict() }

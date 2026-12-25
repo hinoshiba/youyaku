@@ -13,6 +13,8 @@ enum TestLocalStorage {
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: root) }
         refinementSelection()
+        try refreshedHistory(in: root.appendingPathComponent("refresh"))
+        try pendingHistory(in: root.appendingPathComponent("pending"))
         try concurrentEdits(in: root.appendingPathComponent("concurrent"))
         try redirectedFiles(in: root.appendingPathComponent("redirected"))
         try retryWhileLocked(in: root.appendingPathComponent("lock"))
@@ -24,6 +26,95 @@ enum TestLocalStorage {
         try blockedBackup(in: root.appendingPathComponent("blocked"))
         try corruptFiles(in: root.appendingPathComponent("corrupt"))
         print("Local history and settings checks passed")
+    }
+
+    private static func refreshedHistory(in directory: URL) throws {
+        let store = HistoryStore(directory: directory)
+        let id = store.add(raw: "original", refined: "が", mode: .clean, model: "A")
+        let displayed = store.entries[0]
+        let stamp = store.refreshRevision
+        var publications = 0
+        let observer = store.$entries.dropFirst().sink { _ in publications += 1 }
+        defer { observer.cancel() }
+        var search = HistorySearch()
+        search.text = "original"
+        precondition(search.results(in: store).count == 1)
+        store.refreshIfChanged()
+        precondition(store.canUse(displayed) && publications == 0 && store.refreshRevision == stamp)
+
+        let other = HistoryStore(directory: directory)
+        other.add(raw: "second", refined: "", mode: .raw, model: "-")
+        precondition(store.canUse(displayed))
+        precondition(store.entries.count == 2 && publications == 1 && store.refreshRevision != stamp)
+        precondition(search.results(in: store).map(\.id) == [id])
+        // An unrelated addition must not prevent the original take from finishing.
+        store.updateRefined(id: id, refined: "ok", mode: .clean, model: "A")
+        precondition(!store.canUse(displayed))
+        precondition(HistoryStore(directory: directory).entries.last?.refined == "ok")
+
+        other.refreshIfChanged()
+        other.updateRaw(id: id, raw: "another take")
+        let captured = store.entries.last!
+        precondition(!store.canUse(captured))
+        precondition(search.results(in: store).isEmpty)
+        let newer = store.entries[0]
+        precondition(newer.raw == "another take" && store.canUse(newer))
+        store.updateRaw(id: id, raw: "late resume")
+        store.updateRefined(id: id, refined: "late", mode: .clean, model: "B")
+        precondition(store.entries.first == newer)
+        precondition(HistoryStore(directory: directory).entries.first == newer)
+        other.clear()
+        precondition(!store.canUse(newer) && store.entries.isEmpty)
+
+        let next = store.add(raw: "next", refined: "が", mode: .clean, model: "A")
+        let composed = store.entries[0]
+        other.refreshIfChanged()
+        other.updateRefined(id: next, refined: "か\u{3099}", mode: .clean, model: "A")
+        // Canonically identical text with different bytes needs a fresh tap.
+        precondition(!store.canUse(composed) && store.canUse(store.entries[0]))
+
+        let url = directory.appendingPathComponent("history.json")
+        let previous = try Data(contentsOf: url)
+        let invalid = Data("partial input".utf8)
+        try invalid.write(to: url, options: .atomic)
+        store.refreshIfChanged()
+        store.refreshIfChanged()
+        precondition(store.entries.isEmpty && store.storageIssue == .unreadable)
+        let preserved = try Data(contentsOf: url)
+        precondition(preserved == invalid)
+        try previous.write(to: url, options: .atomic)
+        store.refreshIfChanged()
+        precondition(store.entries.map(\.id) == [next] && store.storageIssue == nil)
+        try fm.removeItem(at: url)
+        store.refreshIfChanged()
+        precondition(store.entries.isEmpty && !fm.fileExists(atPath: url.path))
+    }
+
+    private static func pendingHistory(in directory: URL) throws {
+        let store = HistoryStore(directory: directory)
+        let id = store.add(raw: "initial", refined: "", mode: .raw, model: "-")
+        try blocked(directory) {
+            store.updateRefined(id: id, refined: "draft", mode: .clean, model: "A")
+            store.refreshIfChanged()
+            precondition(store.storageIssue == .unsaved && store.canUse(store.entries[0]))
+        }
+        let other = HistoryStore(directory: directory)
+        other.updateRaw(id: id, raw: "external")
+        store.retry()
+        store.refreshIfChanged()
+        precondition(store.storageIssue == .conflict && store.entries[0].refined == "draft")
+        precondition(store.canUse(store.entries[0]))
+        precondition(HistoryStore(directory: directory).entries.first?.raw == "external")
+
+        try blocked(directory) {
+            other.delete(ids: [id])
+            other.refreshIfChanged()
+            precondition(other.storageIssue == .deletionFailed([id]) && other.entries.count == 1)
+        }
+        other.refreshIfChanged()
+        precondition(other.storageIssue == .deletionFailed([id]) && other.canUse(other.entries[0]))
+        other.retry()
+        precondition(other.storageIssue == nil && other.entries.isEmpty)
     }
 
     private static func refinementSelection() {
