@@ -12,14 +12,31 @@ SOURCES = ROOT / "Sources/Youyaku"
 
 class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
-        slow = self.path in ("/first", "/second")
+        slow = self.path in ("/first", "/second", "/oversize")
         size = 4_194_304 if slow else 16_384
         start = int(self.headers.get("Range", "bytes=0-").split("=")[1].split("-")[0])
         self.server.requests.append((self.path, start))
+        if "Cookie" in self.headers:
+            self.server.received_cookie = True
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/complete")
+            self.end_headers()
+            return
         if self.path == "/missing":
             self.send_error(404)
             return
-        self.send_response(206 if start else 200)
+        ranges = {
+            "/prefix": "bytes 0-16383/32768",
+            "/unknown-size": "bytes 0-16383/*",
+            "/wrong-offset": "bytes 1-16383/16384",
+            "/missing-range": None,
+            "/complete": "bytes 0-16383/16384",
+        }
+        self.send_response(206 if start or self.path in ranges else 200)
+        if ranges.get(self.path):
+            self.send_header("Content-Range", ranges[self.path])
+        self.send_header("Set-Cookie", "fixture=1; Path=/")
         self.send_header("Content-Length", str(size - start))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("ETag", f'"{self.path}"')
@@ -33,6 +50,8 @@ class Fixture(BaseHTTPRequestHandler):
                 if offset == 0 and self.path != "/bad-format":
                     body = b"GGUF" + body[4:]
                 self.wfile.write(body)
+                if self.path == "/oversize":
+                    self.server.oversize_bytes += len(body)
                 if slow:
                     time.sleep(0.006)
         except (BrokenPipeError, ConnectionResetError):
@@ -48,6 +67,8 @@ if __name__ == "__main__":
                         ROOT / "Scripts/TestModelDownloads.swift", "-o", binary], check=True)
         with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
             server.requests = []
+            server.received_cookie = False
+            server.oversize_bytes = 0
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 subprocess.run([binary, f"http://127.0.0.1:{server.server_port}/", ROOT / "Scripts/eval/models.json"],
@@ -56,3 +77,6 @@ if __name__ == "__main__":
                 server.shutdown()
             assert server.requests[:2] == [("/first", 0), ("/second", 0)], server.requests
             assert any(path == "/second" and start > 0 for path, start in server.requests), server.requests
+            assert not server.received_cookie
+            assert ("/complete", 0) in server.requests
+            assert 65_536 < server.oversize_bytes < 4_194_304, server.oversize_bytes

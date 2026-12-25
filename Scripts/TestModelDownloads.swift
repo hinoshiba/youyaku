@@ -29,6 +29,37 @@ enum TestModelDownloads {
         precondition(!accept(100_000_000, 100_000_000))
     }
 
+    private static func checkResponses() {
+        let source = URL(string: "https://models.example/catalog")!
+        func allows(_ destination: String) -> Bool {
+            ModelDownloadResponse.allowsRedirect(from: source, to: URL(string: destination)!)
+        }
+        precondition(allows("https://cdn.example/artifact?version=2"))
+        precondition(!allows("http://models.example/artifact"))
+        precondition(!allows("file:///artifact"))
+        precondition(!allows("https://name@cdn.example/artifact"))
+
+        func complete(_ header: String?, payload: String? = nil, range: String? = nil,
+                      expected: Int64 = 0) -> Bool {
+            ModelDownloadResponse.isCompleteRange(
+                header, payloadLength: payload, requestedRange: range,
+                fileSize: 12, expectedBytes: expected
+            )
+        }
+        precondition(complete("bytes 0-11/12", payload: "12"))
+        precondition(complete("BYTES 4-11/12", payload: "8", range: "bytes=4-"))
+        precondition(complete("bytes 4-11/*", range: "bytes=4-", expected: 12))
+        precondition(!complete("bytes 4-11/12", payload: "12", range: "bytes=4-"))
+        precondition(!complete("bytes 4-11/12", payload: "8", range: "bytes=5-"))
+        precondition(!complete("bytes 4-11/12"))
+        precondition(!complete(nil))
+        for invalid in ["bytes 0-11/13", "bytes 0-10/12", "bytes 12-11/12", "bytes 0-11/*",
+                        "bytes +0-11/12", "bytes 0-11/12,13", "items 0-11/12", "bytes */12",
+                        "bytes 0-11/18446744073709551616", "bytes 0-18446744073709551615/12"] {
+            precondition(!complete(invalid))
+        }
+    }
+
     private static func checkCatalog() throws {
         struct Entry: Decodable {
             let name: String
@@ -52,13 +83,17 @@ enum TestModelDownloads {
     @MainActor
     static func main() async throws {
         checkProgress()
+        checkResponses()
         try checkCatalog()
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? fm.removeItem(at: root) }
         let endpoint = URL(string: CommandLine.arguments[1])!
         precondition(endpoint.host == "127.0.0.1")
-        let session = URLSession(configuration: .ephemeral)
+        let session = ModelStore.makeSession()
+        let config = session.configuration
+        precondition(!config.httpShouldSetCookies && config.httpCookieStorage == nil)
+        precondition(config.urlCredentialStorage == nil && config.urlCache == nil)
         defer { session.invalidateAndCancel() }
         let store = ModelStore(directory: root, session: session)
         let name = "sample.gguf"
@@ -105,11 +140,14 @@ enum TestModelDownloads {
         precondition(store.lastError == nil && installs == [name])
         precondition(!fm.fileExists(atPath: partial.path))
 
-        for path in ["bad-format", "wrong-size", "missing"] {
-            start(path, expected: path == "wrong-size" ? 123 : nil)
+        for path in ["bad-format", "wrong-size", "missing", "prefix", "unknown-size",
+                     "wrong-offset", "missing-range", "oversize"] {
+            let expected: Int64? = path == "wrong-size" ? 123 : path == "oversize" ? 65_536 : nil
+            start(path, expected: expected)
             try await waitFor { store.downloads.isEmpty }
             let current = try Data(contentsOf: destination)
             precondition(store.lastError != nil && installs == [name] && current == received)
+            precondition(!fm.fileExists(atPath: partial.path))
         }
 
         // Correct length and header, wrong contents. Keep the working model.
@@ -118,7 +156,8 @@ enum TestModelDownloads {
         let preserved = try Data(contentsOf: destination)
         precondition(store.lastError != nil && installs == [name] && preserved == received)
 
-        start("replacement")
+        // A redirect to a complete range is a valid custom model download.
+        start("redirect")
         try await waitFor { store.downloads.isEmpty }
         let replacement = try Data(contentsOf: destination)
         precondition(replacement.last == 65 && store.lastError == nil && installs == [name, name])

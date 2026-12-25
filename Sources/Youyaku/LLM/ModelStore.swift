@@ -50,8 +50,13 @@ final class ModelStore: ObservableObject {
 
     private let session: URLSession
 
-    private static func makeSession() -> URLSession {
-        let config = URLSessionConfiguration.default
+    static func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 60 * 60 * 6
         return URLSession(configuration: config)
@@ -145,7 +150,10 @@ final class ModelStore: ObservableObject {
         // 既存の再開ファイルも URLSession が復元したリクエストを照合して使う。
         if let data = takeResumeData(for: fileName) {
             let candidate = session.downloadTask(withResumeData: data)
-            if candidate.originalRequest?.url?.absoluteString == url.absoluteString {
+            if candidate.originalRequest?.url?.absoluteString == url.absoluteString,
+               candidate.currentRequest?.url.map({ current in
+                   current == url || ModelDownloadResponse.allowsRedirect(from: url, to: current)
+               }) ?? true {
                 return candidate
             }
             candidate.cancel()
@@ -268,6 +276,11 @@ final class ModelStore: ObservableObject {
                 "ダウンロードしたファイルのサイズが想定と一致しません(想定 \(expectedLabel) / 実際 \(actualLabel))。配布元でファイルが変更された可能性があります。",
                 "The downloaded file size does not match the expected size (expected \(expectedLabel), got \(actualLabel)). The file may have changed at the source."
             )
+        case .incomplete:
+            lastError = tr(
+                "モデル全体の受信を確認できませんでした。既存のモデルは変更していません。",
+                "Could not confirm a complete download. Existing models were left unchanged."
+            )
         case .wrongDigest:
             lastError = tr(
                 "モデルの検証に失敗しました。ダウンロードしたファイルは保存されませんでした。もう一度お試しください。",
@@ -371,6 +384,45 @@ struct ModelProgressGate {
     }
 }
 
+enum ModelDownloadResponse {
+    // 配布元から CDN への HTTPS リダイレクトは維持する。
+    static func allowsRedirect(from origin: URL, to destination: URL) -> Bool {
+        guard let host = destination.host, !host.isEmpty,
+              destination.user == nil, destination.password == nil else { return false }
+        if destination.scheme?.lowercased() == "https" { return true }
+        return origin.scheme?.lowercased() == "http" && destination.scheme?.lowercased() == "http"
+            && origin.host?.lowercased() == host.lowercased() && origin.port == destination.port
+    }
+
+    // 再開時の Content-Length は残りのバイト数。Content-Range の終端と
+    // URLSession が結合したファイルの長さで、全体を取得できたことを確認する。
+    static func isCompleteRange(
+        _ header: String?, payloadLength: String?, requestedRange: String?,
+        fileSize: UInt64, expectedBytes: Int64
+    ) -> Bool {
+        guard let header else { return false }
+        let fields = header.split(separator: " ", omittingEmptySubsequences: true)
+        guard fields.count == 2, fields[0].lowercased() == "bytes" else { return false }
+        let parts = fields[1].split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let bounds = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+        func decimal(_ text: Substring) -> UInt64? {
+            guard text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return UInt64(text)
+        }
+        guard bounds.count == 2, let start = decimal(bounds[0]), let end = decimal(bounds[1]),
+              start <= end, fileSize > 0, end == fileSize - 1 else { return false }
+        if let payloadLength, decimal(payloadLength[...]) != fileSize - start { return false }
+        if let requestedRange {
+            guard requestedRange.lowercased() == "bytes=\(start)-" else { return false }
+        } else if start > 0 && payloadLength == nil {
+            return false
+        }
+        if parts[1] == "*" { return expectedBytes > 0 && fileSize == expectedBytes }
+        return decimal(parts[1]) == fileSize
+    }
+}
+
 private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
     enum Event: Sendable {
         case progress(ModelDownload)
@@ -382,6 +434,7 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
         case invalidStatus(Int)
         case wrongSize(Int64, Int64)
         case wrongDigest
+        case incomplete
         case invalidFormat
         case saveFailed(Error)
         case ready(URL)
@@ -390,6 +443,7 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
     private let destination: URL
     private let expectedBytes: Int64
     private let progress = OSAllocatedUnfairLock(initialState: ModelProgressGate())
+    private let oversized = OSAllocatedUnfairLock<Int64?>(initialState: nil)
     private let receive: @MainActor @Sendable (URLSessionTask, Event) async -> Void
 
     init(destination: URL, expectedBytes: Int64,
@@ -399,9 +453,30 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
         self.receive = receive
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let origin = response.url, let next = request.url,
+              ModelDownloadResponse.allowsRedirect(from: origin, to: next) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
+        if expectedBytes > 0, totalBytesWritten > expectedBytes {
+            let first = oversized.withLock { observed in
+                guard observed == nil else { return false }
+                observed = totalBytesWritten
+                return true
+            }
+            if first { downloadTask.cancel() }
+            return
+        }
         let value = ModelDownload(totalBytes: totalBytesExpectedToWrite, receivedBytes: totalBytesWritten)
         guard progress.withLock({ $0.shouldPublish(value) }) else { return }
         Task { @MainActor [receive] in await receive(downloadTask, .progress(value)) }
@@ -409,12 +484,21 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
-        Task { @MainActor [receive] in await receive(task, .complete(.failed(error))) }
+        let outcome: Outcome
+        if let observed = oversized.withLock({ $0 }) {
+            outcome = .wrongSize(expectedBytes, observed)
+        } else {
+            outcome = .failed(error)
+        }
+        Task { @MainActor [receive] in await receive(task, .complete(outcome)) }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
-        let event = validateAndStage(location, status: (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0)
+        let event = validateAndStage(
+            location, response: downloadTask.response as? HTTPURLResponse,
+            requestedRange: downloadTask.currentRequest?.value(forHTTPHeaderField: "Range")
+        )
         Task { @MainActor [receive] in
             await receive(downloadTask, .complete(event))
             // キャンセル済みのタスクや保存失敗時の一時ファイルも回収する。
@@ -438,15 +522,27 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
         return hash.finalize().map { String(format: "%02x", $0) }.joined() == expected
     }
 
-    private func validateAndStage(_ location: URL, status: Int) -> Outcome {
+    private func validateAndStage(
+        _ location: URL, response: HTTPURLResponse?, requestedRange: String?
+    ) -> Outcome {
+        let status = response?.statusCode ?? 0
         guard status == 200 || status == 206 else { return .invalidStatus(status) }
         let fm = FileManager.default
         do {
             let handle = try FileHandle(forReadingFrom: location)
             defer { try? handle.close() }
-            if expectedBytes > 0 {
+            if expectedBytes > 0 || status == 206 {
                 let size = try handle.seekToEnd()
-                guard size == expectedBytes else { return .wrongSize(expectedBytes, Int64(clamping: size)) }
+                if expectedBytes > 0, size != expectedBytes {
+                    return .wrongSize(expectedBytes, Int64(clamping: size))
+                }
+                if status == 206, !ModelDownloadResponse.isCompleteRange(
+                    response?.value(forHTTPHeaderField: "Content-Range"),
+                    payloadLength: response?.value(forHTTPHeaderField: "Content-Length"),
+                    requestedRange: requestedRange, fileSize: size, expectedBytes: expectedBytes
+                ) {
+                    return .incomplete
+                }
                 try handle.seek(toOffset: 0)
             }
             guard try handle.read(upToCount: 4) == Data("GGUF".utf8) else { return .invalidFormat }
