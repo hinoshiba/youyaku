@@ -29,6 +29,44 @@ struct ModelDownload {
     }
 }
 
+// 転送中に書き込んだ分は空き容量に既に反映される。未受信の分だけ見込む。
+struct ModelDiskBudget {
+    static let headroom: Int64 = 1_000_000_000
+    static let minimumDownload: Int64 = 1_000_000_000
+
+    static func availableSpace(at directory: URL) -> Int64 {
+        let attrs = try? FileManager.default.attributesOfFileSystem(forPath: directory.path)
+        return (attrs?[.systemFreeSize] as? Int64) ?? 0
+    }
+
+    static func canStart(free: Int64, required: Int64, active: some Sequence<ModelDownload>) -> Bool {
+        guard required >= 0, free >= headroom, free - headroom >= required else { return false }
+        var remaining = free - headroom - required
+        for transfer in active where !transfer.isVerifying {
+            let total = transfer.totalBytes > 0 ? transfer.totalBytes : minimumDownload
+            let pending = max(0, total - max(0, transfer.receivedBytes))
+            guard remaining >= pending else { return false }
+            remaining -= pending
+        }
+        return true
+    }
+
+    // 長さが分からない転送も、最初と約16 MBごとに空きを確認する。
+    private var lastCheck: Int64?
+
+    mutating func shouldCheck(at written: Int64) -> Bool {
+        guard written >= 0 else { return false }
+        if let lastCheck, written - lastCheck < 16_000_000 { return false }
+        lastCheck = written
+        return true
+    }
+
+    static func canContinue(free: Int64, transfer: ModelDownload) -> Bool {
+        let pending = max(0, transfer.totalBytes) - max(0, transfer.receivedBytes)
+        return free >= headroom && free - headroom >= max(0, pending)
+    }
+}
+
 // GGUF モデルを Hugging Face 等から直接ダウンロード・管理する
 @MainActor
 final class ModelStore: ObservableObject {
@@ -43,6 +81,7 @@ final class ModelStore: ObservableObject {
     private var verifications: [String: Task<Bool, Error>] = [:]
     private var pendingCancellations: [String: Int] = [:]
     private let directory: URL
+    private let availableSpace: @Sendable (URL) -> Int64
 
     private var partialsDirectory: URL {
         directory.appendingPathComponent(".partials", isDirectory: true)
@@ -63,7 +102,9 @@ final class ModelStore: ObservableObject {
     }
 
     init(directory: URL = SettingsStore.directory.appendingPathComponent("Models", isDirectory: true),
-         session: URLSession? = nil) {
+         session: URLSession? = nil,
+         availableSpace: @escaping @Sendable (URL) -> Int64 = { ModelDiskBudget.availableSpace(at: $0) }) {
+        self.availableSpace = availableSpace
         self.directory = directory
         self.session = session ?? Self.makeSession()
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -92,8 +133,7 @@ final class ModelStore: ObservableObject {
     }
 
     var freeDiskSpace: Int64 {
-        let attrs = try? FileManager.default.attributesOfFileSystem(forPath: directory.path)
-        return (attrs?[.systemFreeSize] as? Int64) ?? 0
+        availableSpace(directory)
     }
 
     // MARK: - ダウンロード
@@ -126,8 +166,8 @@ final class ModelStore: ObservableObject {
             return
         }
         // サイズ不明(任意URL)の場合も最低 2GB の余裕を要求する
-        let required = max(expectedBytes ?? 0, 1_000_000_000)
-        if freeDiskSpace - 1_000_000_000 < required {
+        let required = max(expectedBytes ?? 0, ModelDiskBudget.minimumDownload)
+        if !ModelDiskBudget.canStart(free: freeDiskSpace, required: required, active: downloads.values) {
             lastError = tr("ディスクの空き容量が不足しています(必要: 約 \(Format.bytes(required)) + 余裕)", "Not enough free disk space (about \(Format.bytes(required)) needed, plus headroom)")
             return
         }
@@ -138,7 +178,8 @@ final class ModelStore: ObservableObject {
         let task = makeTask(url: url, fileName: fileName)
         // 再開時もタスクごとに保存先と予定サイズを固定する。
         task.delegate = ModelTransfer(destination: directory.appendingPathComponent(fileName),
-                                      expectedBytes: expectedBytes ?? 0) { [weak self] task, event in
+                                      expectedBytes: expectedBytes ?? 0,
+                                      availableSpace: availableSpace) { [weak self] task, event in
             await self?.receive(event, from: task, fileName: fileName, expectedSHA256: expectedSHA256)
         }
         tasks[fileName] = task
@@ -275,6 +316,11 @@ final class ModelStore: ObservableObject {
             lastError = tr(
                 "ダウンロードしたファイルのサイズが想定と一致しません(想定 \(expectedLabel) / 実際 \(actualLabel))。配布元でファイルが変更された可能性があります。",
                 "The downloaded file size does not match the expected size (expected \(expectedLabel), got \(actualLabel)). The file may have changed at the source."
+            )
+        case .insufficientSpace:
+            lastError = tr(
+                "ダウンロード中に空き容量が不足しました。容量を確保してからやり直してください。既存のモデルは変更していません。",
+                "Not enough disk space to finish the download. Free up space and try again. Existing models were left unchanged."
             )
         case .incomplete:
             lastError = tr(
@@ -433,6 +479,7 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
         case failed(Error)
         case invalidStatus(Int)
         case wrongSize(Int64, Int64)
+        case insufficientSpace
         case wrongDigest
         case incomplete
         case invalidFormat
@@ -442,13 +489,20 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
 
     private let destination: URL
     private let expectedBytes: Int64
-    private let progress = OSAllocatedUnfairLock(initialState: ModelProgressGate())
-    private let oversized = OSAllocatedUnfairLock<Int64?>(initialState: nil)
+    private struct State {
+        var progress = ModelProgressGate()
+        var budget = ModelDiskBudget()
+        var stopped: Outcome?
+    }
+
+    private let availableSpace: @Sendable (URL) -> Int64
+    private let state = OSAllocatedUnfairLock(initialState: State())
     private let receive: @MainActor @Sendable (URLSessionTask, Event) async -> Void
 
-    init(destination: URL, expectedBytes: Int64,
+    init(destination: URL, expectedBytes: Int64, availableSpace: @escaping @Sendable (URL) -> Int64,
          receive: @escaping @MainActor @Sendable (URLSessionTask, Event) async -> Void) {
         self.destination = destination
+        self.availableSpace = availableSpace
         self.expectedBytes = expectedBytes
         self.receive = receive
     }
@@ -468,34 +522,42 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
-        if expectedBytes > 0, totalBytesWritten > expectedBytes {
-            let first = oversized.withLock { observed in
-                guard observed == nil else { return false }
-                observed = totalBytesWritten
-                return true
+        // カタログ記載のサイズは、再開時や Content-Length のない応答でも保持する。
+        let total = expectedBytes > 0 ? expectedBytes : totalBytesExpectedToWrite
+        let value = ModelDownload(totalBytes: total, receivedBytes: totalBytesWritten)
+        enum Action { case skip, publish, stop }
+        let action = state.withLock { state -> Action in
+            guard state.stopped == nil else { return .skip }
+            if expectedBytes > 0, totalBytesWritten > expectedBytes {
+                state.stopped = .wrongSize(expectedBytes, totalBytesWritten)
+                return .stop
             }
-            if first { downloadTask.cancel() }
-            return
+            if state.budget.shouldCheck(at: totalBytesWritten),
+               !ModelDiskBudget.canContinue(free: availableSpace(destination.deletingLastPathComponent()),
+                                            transfer: value) {
+                state.stopped = .insufficientSpace
+                return .stop
+            }
+            return state.progress.shouldPublish(value) ? .publish : .skip
         }
-        let value = ModelDownload(totalBytes: totalBytesExpectedToWrite, receivedBytes: totalBytesWritten)
-        guard progress.withLock({ $0.shouldPublish(value) }) else { return }
-        Task { @MainActor [receive] in await receive(downloadTask, .progress(value)) }
+        switch action {
+        case .skip: break
+        case .stop: downloadTask.cancel()
+        case .publish:
+            Task { @MainActor [receive] in await receive(downloadTask, .progress(value)) }
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
-        let outcome: Outcome
-        if let observed = oversized.withLock({ $0 }) {
-            outcome = .wrongSize(expectedBytes, observed)
-        } else {
-            outcome = .failed(error)
-        }
+        let outcome = state.withLock { $0.stopped } ?? .failed(error)
         Task { @MainActor [receive] in await receive(task, .complete(outcome)) }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
-        let event = validateAndStage(
+        // 最後の書き込みで停止しても、完了通知からファイルを差し替えない。
+        let event = state.withLock { $0.stopped } ?? validateAndStage(
             location, response: downloadTask.response as? HTTPURLResponse,
             requestedRange: downloadTask.currentRequest?.value(forHTTPHeaderField: "Range")
         )
@@ -527,6 +589,10 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
     ) -> Outcome {
         let status = response?.statusCode ?? 0
         guard status == 200 || status == 206 else { return .invalidStatus(status) }
+        // 最後の確認後の短い転送でも、空きが足りなければ保存前に止める。
+        guard availableSpace(destination.deletingLastPathComponent()) >= ModelDiskBudget.headroom else {
+            return .insufficientSpace
+        }
         let fm = FileManager.default
         do {
             let handle = try FileHandle(forReadingFrom: location)

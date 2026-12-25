@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // Exercise the production URLSession delegate with a private loopback server and a temporary model directory.
 @main
@@ -10,6 +11,35 @@ enum TestModelDownloads {
             try await Task.sleep(for: .milliseconds(20))
         }
         throw URLError(.timedOut)
+    }
+
+    private static func checkDiskBudget() {
+        let gb: Int64 = 1_000_000_000
+        func fits(_ free: Int64, _ active: ModelDownload...) -> Bool {
+            ModelDiskBudget.canStart(free: free, required: gb, active: active)
+        }
+        let partial = ModelDownload(totalBytes: 2 * gb, receivedBytes: gb / 2)
+        let unknown = ModelDownload(totalBytes: -1, receivedBytes: gb / 2)
+        let checking = ModelDownload(totalBytes: 2 * gb, receivedBytes: 0, isVerifying: true)
+        let huge = ModelDownload(totalBytes: .max, receivedBytes: 1)
+        precondition(!fits(2 * gb - 1))
+        precondition(fits(2 * gb, checking))
+        precondition(!fits(4 * gb - 1, partial, unknown))
+        precondition(fits(4 * gb, partial, checking, unknown))
+        precondition(!fits(.max, huge, huge))
+        precondition(!fits(.min, unknown))
+        precondition(ModelDiskBudget.canContinue(free: gb, transfer: unknown))
+        precondition(!ModelDiskBudget.canContinue(free: gb - 1, transfer: unknown))
+        precondition(ModelDiskBudget.canContinue(free: 5 * gb / 2, transfer: partial))
+        precondition(!ModelDiskBudget.canContinue(free: 5 * gb / 2 - 1, transfer: partial))
+        precondition(!ModelDiskBudget.canContinue(free: .max, transfer: huge))
+
+        var budget = ModelDiskBudget()
+        precondition(budget.shouldCheck(at: 1))
+        precondition(!budget.shouldCheck(at: 1))
+        precondition(!budget.shouldCheck(at: 16_000_000))
+        precondition(budget.shouldCheck(at: 16_000_001))
+        precondition(!budget.shouldCheck(at: 2))
     }
 
     private static func checkProgress() {
@@ -82,6 +112,7 @@ enum TestModelDownloads {
 
     @MainActor
     static func main() async throws {
+        checkDiskBudget()
         checkProgress()
         checkResponses()
         try checkCatalog()
@@ -95,7 +126,22 @@ enum TestModelDownloads {
         precondition(!config.httpShouldSetCookies && config.httpCookieStorage == nil)
         precondition(config.urlCredentialStorage == nil && config.urlCache == nil)
         defer { session.invalidateAndCancel() }
-        let store = ModelStore(directory: root, session: session)
+        struct Space {
+            var free: Int64 = 1_999_999_999
+            var afterAdmission: Int64?
+        }
+        let space = OSAllocatedUnfairLock(initialState: Space())
+        let store = ModelStore(directory: root, session: session, availableSpace: { url in
+            precondition(url.standardizedFileURL.path == root.standardizedFileURL.path)
+            return space.withLock { sample in
+                let free = sample.free
+                if let next = sample.afterAdmission {
+                    sample.free = next
+                    sample.afterAdmission = nil
+                }
+                return free
+            }
+        })
         let name = "sample.gguf"
         let destination = root.appendingPathComponent(name)
         let partial = root.appendingPathComponent(".partials/" + name + ".resume")
@@ -107,8 +153,16 @@ enum TestModelDownloads {
                            expectedBytes: expected, expectedSHA256: digest)
         }
 
+        start("must-not-start")
+        precondition(store.downloads.isEmpty && store.lastError != nil)
+        space.withLock { $0.free = 2_400_000_000 }
+
         // Wait for real progress before cancelling. Keep the old delegate to replay delayed callbacks.
         start("first")
+        precondition(store.lastError == nil)
+        store.download(from: endpoint.appendingPathComponent("must-not-start"),
+                       fileName: "parallel.gguf", expectedBytes: 1_200_000_000)
+        precondition(store.downloads.count == 1 && store.downloads[name] != nil && store.lastError != nil)
         try await waitFor { (store.downloads[name]?.receivedBytes ?? 0) > 65_536 }
         let tasks = await session.allTasks
         let old = tasks.first as! URLSessionDownloadTask
@@ -149,6 +203,16 @@ enum TestModelDownloads {
             precondition(store.lastError != nil && installs == [name] && current == received)
             precondition(!fm.fileExists(atPath: partial.path))
         }
+
+        // Drop below the reserve after admission. No Content-Length is available for this transfer.
+        space.withLock { $0.afterAdmission = 999_999_999 }
+        start("low-space")
+        precondition(store.downloads[name] != nil)
+        try await waitFor { store.downloads.isEmpty }
+        let unchanged = try Data(contentsOf: destination)
+        precondition(unchanged == received && installs == [name] && store.lastError != nil)
+        precondition(!fm.fileExists(atPath: partial.path))
+        space.withLock { $0.free = 2_400_000_000 }
 
         // Correct length and header, wrong contents. Keep the working model.
         start("replacement", expected: 16_384, digest: String(repeating: "0", count: 64))

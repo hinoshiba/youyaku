@@ -12,7 +12,7 @@ SOURCES = ROOT / "Sources/Youyaku"
 
 class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
-        slow = self.path in ("/first", "/second", "/oversize")
+        slow = self.path in ("/first", "/second", "/oversize", "/low-space")
         size = 4_194_304 if slow else 16_384
         start = int(self.headers.get("Range", "bytes=0-").split("=")[1].split("-")[0])
         self.server.requests.append((self.path, start))
@@ -37,7 +37,8 @@ class Fixture(BaseHTTPRequestHandler):
         if ranges.get(self.path):
             self.send_header("Content-Range", ranges[self.path])
         self.send_header("Set-Cookie", "fixture=1; Path=/")
-        self.send_header("Content-Length", str(size - start))
+        if self.path != "/low-space":
+            self.send_header("Content-Length", str(size - start))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("ETag", f'"{self.path}"')
         if start:
@@ -52,6 +53,8 @@ class Fixture(BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 if self.path == "/oversize":
                     self.server.oversize_bytes += len(body)
+                if self.path == "/low-space":
+                    self.server.low_space_bytes += len(body)
                 if slow:
                     time.sleep(0.006)
         except (BrokenPipeError, ConnectionResetError):
@@ -69,6 +72,7 @@ if __name__ == "__main__":
             server.requests = []
             server.received_cookie = False
             server.oversize_bytes = 0
+            server.low_space_bytes = 0
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 subprocess.run([binary, f"http://127.0.0.1:{server.server_port}/", ROOT / "Scripts/eval/models.json"],
@@ -77,6 +81,8 @@ if __name__ == "__main__":
                 server.shutdown()
             assert server.requests[:2] == [("/first", 0), ("/second", 0)], server.requests
             assert any(path == "/second" and start > 0 for path, start in server.requests), server.requests
+            assert ("/must-not-start", 0) not in server.requests
+            assert 0 < server.low_space_bytes < 4_194_304, server.low_space_bytes
             assert not server.received_cookie
             assert ("/complete", 0) in server.requests
             assert 65_536 < server.oversize_bytes < 4_194_304, server.oversize_bytes
