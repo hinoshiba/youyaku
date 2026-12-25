@@ -12,6 +12,7 @@ enum TestLocalStorage {
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: root) }
+        refinementSelection()
         try concurrentEdits(in: root.appendingPathComponent("concurrent"))
         try redirectedFiles(in: root.appendingPathComponent("redirected"))
         try retryWhileLocked(in: root.appendingPathComponent("lock"))
@@ -23,6 +24,40 @@ enum TestLocalStorage {
         try blockedBackup(in: root.appendingPathComponent("blocked"))
         try corruptFiles(in: root.appendingPathComponent("corrupt"))
         print("Local history and settings checks passed")
+    }
+
+    private static func refinementSelection() {
+        var request = AppSettings()
+        request.builtinModelFile = "alpha.gguf"
+        var current = request
+        current.sounds.toggle()
+        current.model = "inactive"
+        precondition(current.usesSameRefiner(as: request))
+        current.builtinModelFile = "other.gguf"
+        precondition(!current.usesSameRefiner(as: request))
+        current = request
+        current.premises[0].text += "new instructions"
+        precondition(!current.usesSameRefiner(as: request))
+        current = request
+        current.temperature += 0.1
+        precondition(!current.usesSameRefiner(as: request))
+        current = request
+        current.refineMode = .raw
+        precondition(!current.usesSameRefiner(as: request))
+        request.refineMode = .raw
+        current.builtinModelFile = nil
+        precondition(current.usesSameRefiner(as: request))
+
+        request.refineMode = .clean
+        request.engine = .ollama
+        precondition(!current.usesSameRefiner(as: request))
+        request.model = "が"
+        current = request
+        current.model = "か\u{3099}"
+        precondition(!current.usesSameRefiner(as: request))
+        current = request
+        current.ollamaHost = "https://example.invalid"
+        precondition(!current.usesSameRefiner(as: request))
     }
 
     private static func concurrentEdits(in directory: URL) throws {

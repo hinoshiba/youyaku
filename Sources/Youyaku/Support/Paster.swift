@@ -6,6 +6,7 @@ enum DeliveryResult: Equatable {
     case pasted
     case copiedOnly
     case needsAccessibility
+    case confirmationRequired
     case clipboardChanged
     case copyFailed
 
@@ -16,6 +17,9 @@ enum DeliveryResult: Equatable {
         case .copiedOnly:
             return tr("クリップボードにコピーしました(自動貼り付けは行われませんでした)",
                       "Copied to clipboard (auto-paste was not performed)")
+        case .confirmationRequired:
+            return tr("貼り付け先または設定が変わったため、内容を確認してから確定してください",
+                      "The destination or settings changed. Review the result before confirming.")
         case .clipboardChanged:
             return tr("クリップボードが変更されたため貼り付けを中止しました",
                       "Paste canceled because the clipboard changed")
@@ -66,11 +70,32 @@ final class PasteDelivery<Target: Equatable> {
         return board.setString(text, forType: .string) && board.changeCount == count
     }
 
+    /// Captures the intended operation without reading the clipboard or
+    /// asking for Accessibility access while the model is working.
+    struct InstantConfirmation {
+        fileprivate let paste: Bool
+        fileprivate let keep: Bool
+        fileprivate let target: Target?
+    }
+
+    func prepareInstantConfirmation(paste: Bool, keepInClipboard: Bool) -> InstantConfirmation {
+        InstantConfirmation(paste: paste, keep: keepInClipboard, target: paste ? destination() : nil)
+    }
+
     func deliver(_ text: String, paste: Bool, keepInClipboard: Bool,
+                 automatic: InstantConfirmation? = nil,
                  willSchedule: () -> Void = {},
                  completion: @escaping (DeliveryResult) -> Void) {
         // コピーのみの場合は元のデータを展開しない。画像やファイルも含まれ得る。
-        guard paste, let target = destination() else {
+        let target = paste ? destination() : nil
+        if let automatic {
+            guard automatic.paste == paste, automatic.keep == keepInClipboard,
+                  !paste || (target != nil && automatic.target == target) else {
+                completion(.confirmationRequired)
+                return
+            }
+        }
+        guard let target else {
             completion(copy(text) ? .copiedOnly : .copyFailed)
             return
         }
@@ -92,6 +117,11 @@ final class PasteDelivery<Target: Equatable> {
         // 遅延提供されるデータの読み込み中にも所有者が交代し得る。
         guard board.changeCount == original else {
             completion(.clipboardChanged)
+            return
+        }
+        // A delayed clipboard provider can also change the foreground app.
+        if automatic != nil, destination() != target {
+            completion(.confirmationRequired)
             return
         }
         let count = board.clearContents()

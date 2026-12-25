@@ -18,6 +18,7 @@ private final class Fixture {
     let board = NSPasteboard.withUniqueName()
     var target: Int? = 1
     var authorized = true
+    var changeTargetDuringBackup = false
     var submitted = true
     var prepared = 0
     var sends = 0
@@ -25,13 +26,17 @@ private final class Fixture {
     var jobs: [(TimeInterval, @MainActor @Sendable () -> Void)] = []
     lazy var delivery = PasteDelivery<Int>(
         board: board, destination: { [unowned self] in target },
-        trusted: { [unowned self] in authorized },
+        trusted: { [unowned self] in
+            if changeTargetDuringBackup { target = 2 }
+            return authorized
+        },
         sendPaste: { [unowned self] in sends += 1; return submitted },
         schedule: { [unowned self] in jobs.append(($0, $1)) }
     )
 
-    func deliver(_ text: String = "new", paste: Bool = true, keep: Bool = false) {
-        delivery.deliver(text, paste: paste, keepInClipboard: keep) {
+    func deliver(_ text: String = "new", paste: Bool = true, keep: Bool = false,
+                 automatic: PasteDelivery<Int>.InstantConfirmation? = nil) {
+        delivery.deliver(text, paste: paste, keepInClipboard: keep, automatic: automatic) {
             prepared += 1
         } completion: { [unowned self] in results.append($0) }
     }
@@ -61,6 +66,46 @@ private enum TestPasteDelivery {
             test(f)
             precondition(f.jobs.isEmpty)
             checks += 1
+        }
+
+        // The initial target must survive both asynchronous transcription
+        // and refinement. Do not turn a mismatch into an automatic copy.
+        for (before, after): (Int?, Int?) in [(1, 2), (1, nil), (nil, 1), (nil, nil)] {
+            check { f in
+                f.target = before
+                let automatic = f.delivery.prepareInstantConfirmation(paste: true, keepInClipboard: false)
+                f.target = after
+                f.deliver(automatic: automatic)
+                precondition(f.results == [.confirmationRequired] && f.text == "original")
+                precondition(f.sends == 0 && f.prepared == 0)
+            }
+        }
+        for (paste, keep) in [(true, true), (false, false)] {
+            check { f in
+                let automatic = f.delivery.prepareInstantConfirmation(paste: true, keepInClipboard: false)
+                f.deliver(paste: paste, keep: keep, automatic: automatic)
+                precondition(f.results == [.confirmationRequired] && f.text == "original")
+            }
+        }
+        check { f in
+            let automatic = f.delivery.prepareInstantConfirmation(paste: false, keepInClipboard: false)
+            f.deliver(automatic: automatic)
+            precondition(f.results == [.confirmationRequired] && f.text == "original")
+            f.deliver(paste: false, automatic: automatic)
+            precondition(f.results.last == .copiedOnly && f.text == "new")
+        }
+        check { f in
+            let automatic = f.delivery.prepareInstantConfirmation(paste: true, keepInClipboard: false)
+            f.deliver(automatic: automatic)
+            f.fire(0.08)
+            f.fire(2.5)
+            precondition(f.results == [.pasted] && f.sends == 1 && f.text == "original")
+        }
+        check { f in
+            let automatic = f.delivery.prepareInstantConfirmation(paste: true, keepInClipboard: false)
+            f.changeTargetDuringBackup = true
+            f.deliver(automatic: automatic)
+            precondition(f.results == [.confirmationRequired] && f.sends == 0 && f.text == "original")
         }
 
         check { f in

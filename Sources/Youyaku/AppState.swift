@@ -197,15 +197,27 @@ final class AppState: ObservableObject {
            "Recognition was interrupted; your dictation so far has been kept. Press ⌘↩ to resume.")
     }
 
+    private typealias Automatic = PasteDelivery<NSRunningApplication>.InstantConfirmation
+
+    private func prepareInstantConfirmation() -> Automatic? {
+        let s = settings.value
+        guard s.instantPaste else { return nil }
+        return Paster.delivery.prepareInstantConfirmation(paste: s.autoPaste, keepInClipboard: s.keepInClipboard)
+    }
+
     private func finishRecording(autoStopReason: SpeechRecognizer.AutoStopReason? = nil) {
         guard phase == .recording, !recordingTransition.isPending else { return }
         playSound("Tink")
+        // Final transcription can take another 2.5 seconds after Stop.
+        let submitted = settings.value
+        let automatic = autoStopReason == .recognitionFailure ? nil : prepareInstantConfirmation()
         recordingTransition.perform({ [speech] in await speech.stop() }) { [weak self] text in
-            self?.completeRecording(text, autoStopReason: autoStopReason)
+            self?.completeRecording(text, autoStopReason: autoStopReason, submitted: submitted, automatic: automatic)
         }
     }
 
-    private func completeRecording(_ result: String, autoStopReason: SpeechRecognizer.AutoStopReason?) {
+    private func completeRecording(_ result: String, autoStopReason: SpeechRecognizer.AutoStopReason?,
+                                   submitted: AppSettings, automatic: Automatic?) {
         guard phase == .recording else { return }
         let text = result.trimmingCharacters(in: .whitespacesAndNewlines)
         transcript = text
@@ -222,41 +234,38 @@ final class AppState: ObservableObject {
         if let id = sessionHistoryID {
             history.updateRaw(id: id, raw: text)
         } else {
-            sessionHistoryID = history.add(raw: text, refined: "", mode: settings.value.refineMode, model: "-")
+            sessionHistoryID = history.add(raw: text, refined: "", mode: submitted.refineMode, model: "-")
         }
 
         // 認識が中断された場合は、ユーザーが話し終えたわけではないので
         // 自動貼り付けはせず、確定画面に留めて再開手段を案内する
         let interrupted = autoStopReason == .recognitionFailure
 
-        if settings.value.refineMode == .raw {
+        // Do not send the transcript to a refiner selected after Stop.
+        guard settings.value.usesSameRefiner(as: submitted) else {
+            refined = text
+            statusMessage = tr("整形設定が変わったため、原文を表示しています。内容を確認してください",
+                               "Refinement settings changed. Review the original text before confirming.")
+            phase = .result
+            return
+        }
+        if submitted.refineMode == .raw {
             // 変換なしモード: 履歴は音声入力のみのエントリのまま
             refined = text
             phase = .result
             if interrupted {
                 statusMessage = resumeHintText
-            } else {
-                maybeInstantPaste()
+            } else if let automatic, settings.value.instantPaste {
+                accept(automatic: automatic)
             }
         } else {
-            refine(interrupted: interrupted)
+            refine(interrupted: interrupted, automatic: automatic)
         }
     }
 
-    // このセッションの履歴エントリに変換結果を反映する(変換が実際に成功した時のみ呼ぶ)
-    private func recordRefinedToHistory() {
-        guard let id = sessionHistoryID else { return }
+    private func refine(interrupted: Bool = false, automatic: Automatic?) {
         let s = settings.value
-        history.updateRefined(
-            id: id,
-            refined: refined,
-            mode: s.refineMode,
-            model: s.activeModelLabel
-        )
-    }
-
-    func refine(interrupted: Bool = false) {
-        let s = settings.value
+        let historyID = sessionHistoryID
 
         let stream: AsyncThrowingStream<String, Error>
         let modelLabel = s.activeModelLabel
@@ -300,6 +309,7 @@ final class AppState: ObservableObject {
         }
 
         dismissWork?.cancel()   // 予約済みの自動クローズが整形中に発火しないように
+        statusMessage = nil
         phase = .refining
         refined = ""
 
@@ -310,18 +320,20 @@ final class AppState: ObservableObject {
                 var output = Sanitizer.Stream()
                 for try await token in stream {
                     try Task.checkCancellation()
+                    guard self.sessionHistoryID == historyID, self.phase == .refining else { return }
                     if output.append(token) { self.refined = output.visible }
                 }
                 // キャンセル済み・セッション終了済みなら結果を適用しない(誤貼り付け防止)
                 try Task.checkCancellation()
-                guard self.phase == .refining else { return }
+                guard self.sessionHistoryID == historyID, self.phase == .refining else { return }
                 // 前置きやラベルの除去は完了後に一度だけ(途中で消すと表示がちらつく)
                 self.refined = output.cleaned
-                if self.refined.isEmpty {
+                let hasOutput = !self.refined.isEmpty
+                if !hasOutput {
                     self.refined = self.transcript
                     self.statusMessage = tr("整形結果が空だったため、認識結果をそのまま表示しています", "The refined result was empty, so the raw transcription is shown.")
-                } else {
-                    self.recordRefinedToHistory()
+                } else if let historyID {
+                    self.history.updateRefined(id: historyID, refined: self.refined, mode: s.refineMode, model: modelLabel)
                 }
                 self.phase = .result
                 if interrupted {
@@ -330,13 +342,17 @@ final class AppState: ObservableObject {
                     if self.statusMessage == nil {
                         self.statusMessage = self.resumeHintText
                     }
-                } else {
-                    self.maybeInstantPaste()
+                } else if hasOutput, let automatic, self.settings.value.instantPaste {
+                    guard self.settings.value.usesSameRefiner(as: s) else {
+                        self.statusMessage = DeliveryResult.confirmationRequired.message
+                        return
+                    }
+                    self.accept(automatic: automatic)
                 }
             } catch is CancellationError {
                 // dismiss 済み(音声入力は履歴に保存済み)
             } catch {
-                guard !Task.isCancelled, self.phase == .refining else { return }
+                guard !Task.isCancelled, self.sessionHistoryID == historyID, self.phase == .refining else { return }
                 self.refined = self.transcript
                 self.statusMessage = tr("整形に失敗したため原文を表示(\(modelLabel)): \(error.localizedDescription)", "Refinement failed; showing the original text (\(modelLabel)): \(error.localizedDescription)")
                 self.phase = .result
@@ -347,7 +363,7 @@ final class AppState: ObservableObject {
     func retryRefine() {
         guard phase == .result, settings.value.refineMode != .raw else { return }
         recordingTransition.cancel()
-        refine()
+        refine(automatic: prepareInstantConfirmation())
     }
 
     private func cancelRefine() {
@@ -362,7 +378,7 @@ final class AppState: ObservableObject {
 
     // MARK: - 確定・キャンセル
 
-    func accept() {
+    private func accept(automatic: Automatic? = nil) {
         guard phase == .result, !refined.isEmpty else { return }
         recordingTransition.cancel()
         let s = settings.value
@@ -370,7 +386,8 @@ final class AppState: ObservableObject {
 
         dismissWork?.cancel()
         let autoPaste = s.autoPaste
-        Paster.delivery.deliver(refined, paste: autoPaste, keepInClipboard: s.keepInClipboard) {
+        Paster.delivery.deliver(refined, paste: autoPaste, keepInClipboard: s.keepInClipboard,
+                                automatic: automatic) {
             // 送信待ち中の次の録音を妨げない。録音開始時に未送信の処理を取り消す。
             phase = .idle
             statusMessage = nil
@@ -399,7 +416,7 @@ final class AppState: ObservableObject {
             // 自動貼り付けオフの設定では、コピーのみが期待どおりの動作
             playSound("Bottle")
             dismiss()
-        case .clipboardChanged, .copyFailed:
+        case .confirmationRequired, .clipboardChanged, .copyFailed:
             // コピー内容を保証できない時はこのまま再試行できるようにする。
             statusMessage = result.message
         case .needsAccessibility:
@@ -458,12 +475,6 @@ final class AppState: ObservableObject {
         let work = DispatchWorkItem { [weak self] in self?.dismiss() }
         dismissWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
-    private func maybeInstantPaste() {
-        if settings.value.instantPaste {
-            accept()
-        }
     }
 
     // MARK: - HUD キー操作

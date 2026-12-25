@@ -200,14 +200,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func recordRefinedToHistory() {
-        guard let id = sessionHistoryID else { return }
-        let s = settings.value
-        history.updateRefined(id: id, refined: refined, mode: s.refineMode, model: s.activeModelLabel)
-    }
-
     func refine(interrupted: Bool = false) {
         let s = settings.value
+        let historyID = sessionHistoryID
+        let modelLabel = s.activeModelLabel
         guard let file = s.builtinModelFile,
               let local = modelStore.installed.first(where: { $0.fileName == file }) else {
             refined = transcript
@@ -225,6 +221,7 @@ final class AppModel: ObservableObject {
             modelPath: local.fileURL.path, system: system, user: user, temperature: s.temperature
         )
 
+        statusMessage = nil
         phase = .refining
         refined = ""
 
@@ -234,17 +231,18 @@ final class AppModel: ObservableObject {
                 var output = Sanitizer.Stream()
                 for try await token in stream {
                     try Task.checkCancellation()
+                    guard self.sessionHistoryID == historyID, self.phase == .refining else { return }
                     if output.append(token) { self.refined = output.visible }
                 }
                 try Task.checkCancellation()
-                guard self.phase == .refining else { return }
+                guard self.sessionHistoryID == historyID, self.phase == .refining else { return }
                 // 前置きやラベルの除去は完了後に一度だけ(途中で消すと表示がちらつく)
                 self.refined = output.cleaned
                 if self.refined.isEmpty {
                     self.refined = self.transcript
                     self.statusMessage = tr("整形結果が空だったため、認識結果をそのまま表示しています", "The refined result was empty, so the raw transcription is shown.")
-                } else {
-                    self.recordRefinedToHistory()
+                } else if let historyID {
+                    self.history.updateRefined(id: historyID, refined: self.refined, mode: s.refineMode, model: modelLabel)
                 }
                 self.phase = .result
                 if interrupted, self.statusMessage == nil {
@@ -254,7 +252,7 @@ final class AppModel: ObservableObject {
             } catch is CancellationError {
                 // dismiss 済み
             } catch {
-                guard !Task.isCancelled, self.phase == .refining else { return }
+                guard !Task.isCancelled, self.sessionHistoryID == historyID, self.phase == .refining else { return }
                 self.refined = self.transcript
                 self.statusMessage = tr("整形に失敗したため原文を表示: \(error.localizedDescription)", "Refinement failed; showing the original text: \(error.localizedDescription)")
                 self.phase = .result
@@ -324,7 +322,12 @@ final class AppModel: ObservableObject {
     func copyResult() {
         guard phase == .result, !refined.isEmpty else { return }
         recordingTransition.cancel()
-        recordRefinedToHistory()
+        // Copying a fallback or an earlier result is not a new model run.
+        // Retry pending saves without relabeling or reviving deleted entries.
+        if let id = sessionHistoryID, history.storageIssue?.isDeletion == false,
+           history.entries.contains(where: { $0.id == id }) {
+            history.retry()
+        }
         Clipboard.copy(refined)
         Haptics.success()
         statusMessage = tr("コピーしました", "Copied")
