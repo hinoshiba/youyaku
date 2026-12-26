@@ -87,7 +87,7 @@ struct ModelsView: View {
                 presenting: consentModel
             ) { model in
                 Button(tr("同意してダウンロード", "Agree & Download")) {
-                    app.modelStore.download(from: model.url, fileName: model.fileName, expectedBytes: model.sizeBytes)
+                    app.modelStore.download(model)
                 }
                 if let license = model.licenseURL {
                     Button(tr("ライセンスを表示", "View License")) { openURL(license) }
@@ -179,15 +179,26 @@ struct ModelsView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.orange)
             }
-            HStack(spacing: 8) {
+            let details = HStack(spacing: 8) {
                 stars(model.japaneseStars)
                 Text(model.sizeLabel).font(.system(size: 11)).foregroundStyle(.tertiary)
                 if let license = model.licenseURL {
                     Link(tr("ライセンス", "License"), destination: license)
                         .font(.system(size: 10))
                 }
-                Spacer()
-                controls(model, installed: installed, progress: progress, fit: fit)
+            }
+            let action = controls(model, installed: installed, progress: progress, fit: fit)
+            // 幅が足りないときは進捗や検証状況をつぶさず、操作を次の行に移す。
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    details
+                    Spacer(minLength: 0)
+                    action
+                }
+                VStack(alignment: .trailing, spacing: 8) {
+                    details.frame(maxWidth: .infinity, alignment: .leading)
+                    action
+                }
             }
         }
         .padding(.vertical, 4)
@@ -200,15 +211,20 @@ struct ModelsView: View {
                 .font(.system(size: 11)).foregroundStyle(.green)
         } else if let progress {
             HStack(spacing: 6) {
-                if let f = progress.fraction {
+                if progress.isVerifying {
+                    Text(tr("検証中…", "Verifying…")).font(.system(size: 11)).foregroundStyle(.secondary)
+                } else if let f = progress.fraction {
                     Text("\(Int(f * 100))%").font(.system(size: 11)).monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
-                ProgressView(value: progress.fraction ?? 0).frame(width: 70)
+                if !progress.isVerifying {
+                    ProgressView(value: progress.fraction ?? 0).frame(width: 70)
+                }
                 Button {
                     app.modelStore.cancel(model.fileName)
                 } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(Text(tr("キャンセル", "Cancel")))
             }
         } else {
             Button {

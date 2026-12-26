@@ -2,7 +2,7 @@ import SwiftUI
 
 struct HistoryView: View {
     @EnvironmentObject var app: AppState
-    @State private var query = ""
+    @State private var search = HistorySearch()
     @State private var copiedID: UUID?
     @State private var expandedIDs: Set<UUID> = []
     // 選択モードと選択中の ID。まとめて削除に使う
@@ -13,44 +13,19 @@ struct HistoryView: View {
 
     // 削除確認の対象種別。1 つのダイアログで単一・複数・全部を扱う
     private enum PendingDelete {
-        case single(HistoryEntry)
+        case single(UUID)
         case selected(Set<UUID>)
-        case all
-
-        var count: Int {
-            switch self {
-            case .single: return 1
-            case .selected(let ids): return ids.count
-            case .all: return 0   // 件数は呼び出し側で補完
-            }
-        }
-    }
-
-    // 表示が切り詰められる可能性があるか(行数指定の lineLimit に合わせ、
-    // 文字量と改行数の両方で判定する)
-    private static func isClipped(_ text: String, lineLimit: Int, charBudget: Int) -> Bool {
-        if text.count > charBudget { return true }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).count
-        return lines > lineLimit
-    }
-
-    private var filtered: [HistoryEntry] {
-        guard !query.isEmpty else { return app.history.entries }
-        return app.history.entries.filter {
-            $0.raw.localizedCaseInsensitiveContains(query) ||
-            $0.refined.localizedCaseInsensitiveContains(query)
-        }
+        case all(Set<UUID>)
     }
 
     var body: some View {
-        // 検索フィルタは 1 レンダーにつき 1 回だけ評価する
-        let list = filtered
+        let list = search.results(in: app.history)
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                    TextField(tr("履歴を検索", "Search history"), text: $query)
+                    TextField(tr("履歴を検索", "Search history"), text: $search.text)
                         .textFieldStyle(.plain)
                 }
                 .padding(.horizontal, 10)
@@ -64,6 +39,10 @@ struct HistoryView: View {
             .padding(.horizontal, 24)
             .padding(.vertical, 16)
 
+            if let issue = app.history.storageIssue, !app.history.entries.isEmpty {
+                StorageWarning(message: issue.message, retry: app.history.retry, deleting: issue.isDeletion)
+                    .padding(.bottom, 12)
+            }
             if list.isEmpty {
                 emptyState
             } else {
@@ -77,6 +56,16 @@ struct HistoryView: View {
                     .padding(.bottom, 24)
                 }
             }
+        }
+        .onAppear { app.history.refreshIfChanged() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            app.history.refreshIfChanged()
+        }
+        .onChange(of: app.history.refreshRevision) { _, _ in
+            pendingDelete = nil
+            copiedID = nil
+            expandedIDs = []
+            exitSelectionMode()
         }
         .confirmationDialog(
             confirmTitle,
@@ -129,7 +118,7 @@ struct HistoryView: View {
             }
 
             Button(role: .destructive) {
-                pendingDelete = .all
+                pendingDelete = .all(Set(app.history.entries.map(\.id)))
             } label: {
                 Label(tr("すべて削除", "Delete All"), systemImage: "trash")
                     .font(.system(size: 12))
@@ -137,16 +126,28 @@ struct HistoryView: View {
         }
     }
 
+    @ViewBuilder
     private var emptyState: some View {
+        if let issue = app.history.storageIssue, app.history.entries.isEmpty {
+            StorageWarning(message: issue.message, retry: app.history.retry, deleting: issue.isDeletion)
+                .frame(maxWidth: 420)
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            noResults
+        }
+    }
+
+    private var noResults: some View {
         VStack(spacing: 10) {
             Spacer()
             Image(systemName: "clock.arrow.circlepath")
                 .font(.system(size: 36))
                 .foregroundStyle(.tertiary)
-            Text(query.isEmpty ? tr("まだ履歴がありません", "No history yet") : tr("「\(query)」に一致する履歴はありません", "No history matching \"\(query)\""))
+            Text(search.text.isEmpty ? tr("まだ履歴がありません", "No history yet") : tr("「\(search.text)」に一致する履歴はありません", "No history matching \"\(search.text)\""))
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
-            if query.isEmpty {
+            if search.text.isEmpty {
                 Text(tr("\(app.settings.value.hotkey.display) で音声入力を始めましょう", "Press \(app.settings.value.hotkey.display) to start dictating"))
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
@@ -163,9 +164,8 @@ struct HistoryView: View {
         let expanded = expandedIDs.contains(entry.id)
         let showsRaw = hasRefined && entry.raw != entry.refined
         let isSelected = selectedIDs.contains(entry.id)
-        // 本文は 6 行(約 360 字)、併記の音声入力は 2 行(約 120 字)で切り詰められる
-        let isLong = Self.isClipped(mainText, lineLimit: 6, charBudget: 360)
-            || (showsRaw && Self.isClipped(entry.raw, lineLimit: 2, charBudget: 120))
+        let isLong = !selectionMode && (HistoryPreview.main.needsExpansion(mainText)
+            || (showsRaw && HistoryPreview.original.needsExpansion(entry.raw)))
 
         return HStack(alignment: .top, spacing: 10) {
             // 選択モードのときだけ、行の先頭にチェックマークを出す
@@ -192,7 +192,7 @@ struct HistoryView: View {
                     // 選択モード中は行ごとの操作ボタンを隠す(タップは選択トグルに専念)
                     if !selectionMode {
                         Button {
-                            _ = Paster.deliver(mainText, paste: false, keepInClipboard: true)
+                            guard app.history.canUse(entry), Paster.delivery.copy(mainText) else { return }
                             copiedID = entry.id
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                                 if copiedID == entry.id { copiedID = nil }
@@ -205,7 +205,7 @@ struct HistoryView: View {
                         .buttonStyle(.borderless)
 
                         Button {
-                            pendingDelete = .single(entry)
+                            pendingDelete = .single(entry.id)
                         } label: {
                             Image(systemName: "trash")
                                 .font(.system(size: 11))
@@ -218,7 +218,7 @@ struct HistoryView: View {
 
                 Text(mainText)
                     .font(.system(size: 13))
-                    .lineLimit(expanded ? nil : 6)
+                    .lineLimit(expanded ? nil : HistoryPreview.main.lineLimit)
                     .textSelectionEnabled(!selectionMode)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -231,7 +231,8 @@ struct HistoryView: View {
                                 .foregroundStyle(.tertiary)
                             if !selectionMode {
                                 Button {
-                                    _ = Paster.deliver(entry.raw, paste: false, keepInClipboard: true)
+                                    guard app.history.canUse(entry) else { return }
+                                    Paster.delivery.copy(entry.raw)
                                 } label: {
                                     Image(systemName: "doc.on.doc")
                                         .font(.system(size: 9))
@@ -244,12 +245,12 @@ struct HistoryView: View {
                         Text(entry.raw)
                             .font(.system(size: 11))
                             .foregroundStyle(.tertiary)
-                            .lineLimit(expanded ? nil : 2)
+                            .lineLimit(expanded ? nil : HistoryPreview.original.lineLimit)
                             .textSelectionEnabled(!selectionMode)
                     }
                 }
 
-                if isLong && !selectionMode {
+                if isLong {
                     Button {
                         if expanded {
                             expandedIDs.remove(entry.id)
@@ -296,13 +297,10 @@ struct HistoryView: View {
 
     private func perform(_ pending: PendingDelete) {
         switch pending {
-        case .single(let entry):
-            app.history.delete(entry)
-        case .selected(let ids):
+        case .single(let id):
+            app.history.delete(ids: [id])
+        case .selected(let ids), .all(let ids):
             app.history.delete(ids: ids)
-            exitSelectionMode()
-        case .all:
-            app.history.clear()
             exitSelectionMode()
         }
     }
@@ -329,12 +327,9 @@ struct HistoryView: View {
         case .single:
             return tr("この履歴を削除します。この操作は取り消せません。",
                       "This entry will be deleted. This cannot be undone.")
-        case .selected(let ids):
+        case .selected(let ids), .all(let ids):
             return tr("\(ids.count) 件の履歴が削除されます。この操作は取り消せません。",
                       "This will delete \(ids.count) entries. This cannot be undone.")
-        case .all:
-            return tr("\(app.history.entries.count) 件の履歴が削除されます。この操作は取り消せません。",
-                      "This will delete \(app.history.entries.count) entries. This cannot be undone.")
         }
     }
 }

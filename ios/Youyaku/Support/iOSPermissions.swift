@@ -45,6 +45,8 @@ enum Permissions {
                 "マイクへのアクセスが許可されていません。設定 > Youyaku から許可してください。",
                 "Microphone access is not granted. Enable it in Settings > Youyaku."))
         }
+        // Do not open a second permission prompt after a canceled start.
+        guard !Task.isCancelled else { return EnsureResult(ok: false, message: "") }
         let speechStatus = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
         }

@@ -257,7 +257,12 @@ git push
 
 ```bash
 cp dist/Youyaku-X.Y.Z.dmg dist/Youyaku.dmg
+python3 -B Scripts/check_update_feed.py --release-dmg dist/Youyaku.dmg
 ```
+
+照合に失敗したら公開しない。上のコマンドはバージョンとビルド番号を `Info.plist` と照合し、
+コピーした DMG のサイズと Sparkle の署名を確認する。`Scripts/publish-release.sh` も
+アップロード用に一時コピーしたファイルで同じ検査と公証チケットの確認を行う。
 
 そのうえで GitHub の Web UI で:
 
@@ -328,13 +333,24 @@ macOS 版は [Sparkle 2](https://sparkle-project.org/) を埋め込んでおり�
 `appcast.xml` と `version.txt` の整合性を確認できる。CI でも同じコマンドを実行する。
 ローカル限定のテスト用サーバーに対し、実際の Sparkle で旧版と同版の判定を確認する。
 この検査では DMG のダウンロード・署名の実測・インストールは行わない。
-Pages 公開時はフィードの整合性と DMG の到達性が必要で、失敗した場合は従来の公開内容を維持する。
+
+Pages では `python3 -B Scripts/check_update_feed.py --download _site/download` を実行する。
+GitHub Releases の DMG 全体を一時ディレクトリに取得し、サイズと署名を確認してから
+サイトを公開する。検証には公開鍵のみを使用する。Mac では Xcode の CryptoKit、
+Pages では Node.js の Web Crypto を使う。DMG のマウントや起動は行わない。
+開発版が公開版より先に進んでいても検証できる。失敗した場合は従来のサイトを維持し、
+同じタグの公開済みファイルを上書きせずに、配布物とフィードの組み合わせを確認する。
 
 ## Vendor（llama.cpp / Sparkle）の更新手順
 
 `Scripts/fetch-vendor.sh` は取得する xcframework を **リリースタグ + SHA-256 でピン留め**している
 （GitHub のリリース資産は権限者が後から差し替え可能なため、タグ固定だけでは真正性を担保できない）。
 Dependabot は GitHub Actions と SwiftPM の通常更新を毎日確認し、公開後14日間待つ。
+Linux 上の Dependabot はローカルの Apple 向けバイナリを取得できないため、
+アプリと評価ツールの両方で、ローカルのバイナリターゲットだけを macOS ホストで定義する。
+パッケージ依存を追加するときは OS による条件分岐の外で宣言する。
+CI では Linux 上の両ディレクトリで `swift package show-dependencies --format json` を実行する。
+
 ローカルパスを使う XCFramework は別途、毎週火曜の `vendor-updates.yml` で確認する。
 安定版と配布ファイルの両方が14日以上経過した候補だけを使い、ダウンロードした
 ZIP の SHA-256 を GitHub の配布情報と照合する。llama.cpp は安定版の
@@ -357,6 +373,8 @@ iOS 実機・シミュレータ向けの構成が揃わなければ、警告を�
 1. **URL（タグ）**: `LLAMA_VERSION` / `SPARKLE_VERSION` を新しいリリースタグに変更する。
 2. **SHA-256**: 新しい資産を手元にダウンロードして `shasum -a 256 <zip>` で実測し、
    `LLAMA_SHA256` / `SPARKLE_SHA256` を差し替える。
+   llama.cpp は、照合済みの ZIP で `python3 -B Scripts/llama_eval_cache.py <zip>` を実行し、
+   評価 CI 用の `LLAMA_EVAL_SHA256` も同時に更新する。自動更新の PR は両方の値を含む。
 3. **バージョンファイル**: 展開後に `Vendor/build-apple/.llama-version` / `Vendor/.sparkle-version` へ
    タグと SHA-256 が自動で書き込まれる。どちらかが変わった場合や旧形式の場合は、
    次回のビルドで自動的に再取得される（手動での削除は不要）。

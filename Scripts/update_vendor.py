@@ -11,6 +11,8 @@ import sys
 import tempfile
 import zipfile
 
+from llama_eval_cache import eval_archive
+
 LLAMA = "ggml-org/llama.cpp"
 SPARKLE = "sparkle-project/Sparkle"
 PINS = Path(__file__).with_name("fetch-vendor.sh")
@@ -79,7 +81,7 @@ def verify_download(repo, tag, name, expected):
         if name == "nightly-tag.txt":
             archive.seek(0)
             return archive.read(64).decode("ascii").strip()
-        # Read only the bundle metadata, without extracting or executing code.
+        # Validate the bundle before deriving the evaluation cache pin in memory.
         bundle = "build-apple/llama.xcframework" if repo == LLAMA else "Sparkle.xcframework"
         with zipfile.ZipFile(archive) as package:
             info = package.getinfo(f"{bundle}/Info.plist")
@@ -89,6 +91,8 @@ def verify_download(repo, tag, name, expected):
             if not supports_targets(repo, plistlib.loads(package.read(info)), files):
                 print(f"::warning::Skipping {tag}: required XCFramework slices or files missing", file=sys.stderr)
                 return False
+            if repo == LLAMA:
+                return hashlib.sha256(eval_archive(package)).hexdigest()
             return True
 
 
@@ -131,7 +135,8 @@ def candidate(library, current, now):
             name = f"llama-{tag}-xcframework.zip"
             digest = eligible_asset(build, name, now)
             if digest:
-                return (tag, digest) if verify_download(LLAMA, tag, name, digest) else None
+                eval_digest = verify_download(LLAMA, tag, name, digest)
+                return (tag, digest, eval_digest) if eval_digest else None
     return None
 
 
@@ -139,12 +144,16 @@ def propose(source, library, now):
     prefix = library.upper()
     tag_pattern = r"b[0-9]+" if library == "llama" else r"[0-9]+\.[0-9]+\.[0-9]+"
     pattern = rf'^{prefix}_VERSION="({tag_pattern})"\n{prefix}_SHA256="[a-f0-9]{{64}}"$'
+    if library == "llama":
+        pattern += r'\nLLAMA_EVAL_SHA256="[a-f0-9]{64}"$'
     current, = re.findall(pattern, source, re.MULTILINE)
     update = candidate(library, current, now)
     if not update:
         return source, ""
-    tag, digest = update
+    tag, digest = update[:2]
     pins = f'{prefix}_VERSION="{tag}"\n{prefix}_SHA256="{digest}"'
+    if library == "llama":
+        pins += f'\nLLAMA_EVAL_SHA256="{update[2]}"'
     return re.sub(pattern, pins, source, flags=re.MULTILINE), tag
 
 

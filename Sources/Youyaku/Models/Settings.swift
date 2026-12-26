@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -202,6 +203,20 @@ struct AppSettings: Codable {
         Self.speechLocales.first { $0.id == localeID }?.short ?? localeID
     }
 
+    // A completed request may still be displayed after a settings edit.
+    // Only confirm it automatically if it used the selected configuration.
+    func usesSameRefiner(as other: AppSettings) -> Bool {
+        guard refineMode == other.refineMode else { return false }
+        if refineMode == .raw { return true }
+        guard engine == other.engine, temperature == other.temperature,
+              (activePremise?.text ?? "").utf8.elementsEqual((other.activePremise?.text ?? "").utf8) else { return false }
+        switch engine {
+        case .builtin: return (builtinModelFile ?? "").utf8.elementsEqual((other.builtinModelFile ?? "").utf8)
+        case .ollama:
+            return model.utf8.elementsEqual(other.model.utf8) && ollamaHost.utf8.elementsEqual(other.ollamaHost.utf8)
+        }
+    }
+
     // UI 表示用のモデル名(HUD のチップ等)
     var activeModelLabel: String {
         switch engine {
@@ -252,48 +267,225 @@ struct AppSettings: Codable {
 
 // MARK: - ストア
 
+/// Protect one application-owned file. Loads observe an atomic snapshot.
+/// Cooperating writers compare that snapshot under a short directory lock.
 @MainActor
-final class SettingsStore: ObservableObject {
-    @Published var value: AppSettings {
-        didSet {
-            L10n.current = value.uiLanguage
-            scheduleSave()
+final class LocalJSONFile {
+    struct Conflict: Error {}
+
+    // Our atomic writes replace the inode. Also recognize in-place changes
+    // without keeping another unencrypted copy of the user's text.
+    private struct Revision: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modified: timespec
+        let changed: timespec
+
+        init(_ info: stat) throws {
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink <= 1 else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modified = info.st_mtimespec
+            changed = info.st_ctimespec
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.device == rhs.device && lhs.inode == rhs.inode && lhs.size == rhs.size &&
+                lhs.modified.tv_sec == rhs.modified.tv_sec && lhs.modified.tv_nsec == rhs.modified.tv_nsec &&
+                lhs.changed.tv_sec == rhs.changed.tv_sec && lhs.changed.tv_nsec == rhs.changed.tv_nsec
         }
     }
 
+    private let url: URL
+    private var revision: Revision?
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    private func openDirectory(create: Bool = false) throws -> Int32? {
+        let directory = url.deletingLastPathComponent()
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        if fd >= 0 { return fd }
+        guard errno == ENOENT else { throw CocoaError(.fileReadUnknown) }
+        guard create else { return nil }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return try openDirectory()
+    }
+
+    private func withLock<T>(_ directory: Int32, _ body: () throws -> T) throws -> T {
+        // Never wait for another instance on the UI thread.
+        guard flock(directory, LOCK_EX | LOCK_NB) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { flock(directory, LOCK_UN) }
+        return try body()
+    }
+
+    private func current(in directory: Int32) throws -> Revision? {
+        var info = stat()
+        if fstatat(directory, url.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+            return try Revision(info)
+        }
+        if errno == ENOENT { return nil }
+        throw CocoaError(.fileReadUnknown)
+    }
+
+    private func read(in directory: Int32) throws -> (data: Data, revision: Revision)? {
+        let fd = openat(directory, url.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ENOENT { return nil }
+            throw CocoaError(.fileReadUnknown)
+        }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
+        // An unlocked reader may hold the complete previous inode after
+        // another process replaced it. Never accept multiple hard links.
+        var version = try Revision(info)
+        #if os(macOS)
+        if info.st_mode & 0o077 != 0 {
+            // Tighten legacy permissions through the checked descriptor only.
+            guard fchmod(fd, info.st_mode & 0o600) == 0, fstat(fd, &info) == 0 else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            version = try Revision(info)
+        }
+        #endif
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        return (try handle.readToEnd() ?? Data(), version)
+    }
+
+    /// Compare metadata before decoding an unchanged history on every activation.
+    func isCurrent() throws -> Bool {
+        guard let directory = try openDirectory() else { return revision == nil }
+        defer { close(directory) }
+        return try current(in: directory) == revision
+    }
+
+    func load<Value: Decodable>(_ type: Value.Type, quarantineCorrupt: Bool = true) throws -> Value? {
+        guard let directory = try openDirectory() else {
+            revision = nil
+            return nil
+        }
+        defer { close(directory) }
+        guard let snapshot = try read(in: directory) else {
+            revision = nil
+            return nil
+        }
+        do {
+            let value = try JSONDecoder().decode(type, from: snapshot.data)
+            revision = snapshot.revision
+            return value
+        } catch {
+            // A foreground check should never move a file while another
+            // version of the app may still be writing it.
+            guard quarantineCorrupt else { throw error }
+            // Never quarantine a newer file that appeared while decoding.
+            try withLock(directory) {
+                guard try current(in: directory) == snapshot.revision else { throw Conflict() }
+                let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+                let name = url.lastPathComponent
+                let backup = "\(name).corrupt-\(stamp)-\(UUID().uuidString)"
+                guard renameat(directory, name, directory, backup) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            }
+            revision = nil
+            return nil
+        }
+    }
+
+    func write(_ data: Data, reconcile: ((Data?) throws -> Data)? = nil) throws {
+        guard let directory = try openDirectory(create: true) else { throw CocoaError(.fileWriteUnknown) }
+        defer { close(directory) }
+        try withLock(directory) {
+            let observed = try current(in: directory)
+            let output: Data
+            if observed != revision {
+                guard let reconcile else { throw Conflict() }
+                let current = try read(in: directory)
+                output = try reconcile(current?.data)
+            } else {
+                output = data
+            }
+            #if os(macOS)
+            try replace(output, in: directory)
+            #else
+            try output.write(to: url, options: SettingsStore.writeOptions)
+            #endif
+            revision = try current(in: directory)
+        }
+    }
+
+    #if os(macOS)
+    private func replace(_ data: Data, in directory: Int32) throws {
+        // Keep drafts private from the first byte, including before the atomic rename.
+        let temporary = ".\(UUID().uuidString).tmp"
+        let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { _ = unlinkat(directory, temporary, 0) }
+        try handle.write(contentsOf: data)
+        try handle.close()
+        guard renameat(directory, temporary, directory, url.lastPathComponent) == 0 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
+    #endif
+}
+
+@MainActor
+final class SettingsStore: ObservableObject {
+    enum StorageIssue {
+        case unreadable, unsaved, conflict
+
+        var message: String {
+            switch self {
+            case .unreadable:
+                return tr("保存済みの設定を読み込めません。この間の変更は保存されません。アプリを開き直してください。",
+                          "Saved settings are unavailable. Changes are temporary. Reopen the app to reload your settings.")
+            case .conflict:
+                return tr("設定がほかで変更されました。この変更は未保存です。アプリを開き直して確認してください。",
+                          "Settings changed elsewhere. Your changes are unsaved. Reopen the app to review the saved settings.")
+            case .unsaved:
+                return tr("設定を保存できませんでした。", "Could not save your settings.")
+            }
+        }
+    }
+
+    @Published private(set) var storageIssue: StorageIssue?
+    @Published var value: AppSettings {
+        didSet {
+            L10n.current = value.uiLanguage
+            if storageIssue != .unreadable {
+                needsSave = true
+                scheduleSave()
+            }
+        }
+    }
+
+    private var needsSave = false
     private var saveWork: DispatchWorkItem?
+    private let file: LocalJSONFile
 
     nonisolated static var directory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("Youyaku", isDirectory: true)
     }
 
-    private static var fileURL: URL { directory.appendingPathComponent("settings.json") }
-
-    init() {
-        try? FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
-        if let data = try? Data(contentsOf: Self.fileURL) {
-            if let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
-                value = decoded
-            } else {
-                // 破損したファイルを黙って上書きせず、退避してから初期化する
-                // (ユーザーが前提プリセット等を手動復旧できる余地を残す)
-                Self.quarantineCorruptFile(Self.fileURL)
-                value = AppSettings()
-            }
-        } else {
+    init(directory: URL = SettingsStore.directory) {
+        file = LocalJSONFile(url: directory.appendingPathComponent("settings.json"))
+        do {
+            let loaded = try file.load(AppSettings.self)
+            value = loaded ?? AppSettings()
+            needsSave = loaded == nil
+        } catch {
             value = AppSettings()
+            storageIssue = .unreadable
         }
         L10n.current = value.uiLanguage
-    }
-
-    /// 読み込めなくなった JSON を <name>.corrupt-<日時> に退避する
-    nonisolated static func quarantineCorruptFile(_ url: URL) {
-        let stamp = ISO8601DateFormatter().string(from: Date())
-            .replacingOccurrences(of: ":", with: "-")
-        let dest = url.appendingPathExtension("corrupt-\(stamp)")
-        try? FileManager.default.moveItem(at: url, to: dest)
-        NSLog("Youyaku: could not decode \(url.lastPathComponent); moved to \(dest.lastPathComponent)")
     }
 
     private func scheduleSave() {
@@ -304,15 +496,20 @@ final class SettingsStore: ObservableObject {
     }
 
     func saveNow() {
+        saveWork?.cancel()
+        saveWork = nil
+        // Startup and termination can both request a save without a user edit.
+        guard storageIssue != .unreadable, needsSave else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(value) {
-            do {
-                try data.write(to: Self.fileURL, options: Self.writeOptions)
-                Self.restrictPermissions(Self.fileURL)
-            } catch {
-                NSLog("Youyaku: failed to save settings.json: \(error.localizedDescription)")
-            }
+        do {
+            try file.write(encoder.encode(value))
+            needsSave = false
+            if storageIssue != nil { storageIssue = nil }
+        } catch is LocalJSONFile.Conflict {
+            if storageIssue != .conflict { storageIssue = .conflict }
+        } catch {
+            if storageIssue != .unsaved { storageIssue = .unsaved }
         }
     }
 

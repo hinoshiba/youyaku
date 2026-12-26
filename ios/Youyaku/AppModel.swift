@@ -32,7 +32,8 @@ final class AppModel: ObservableObject {
     let llamaEngine = LlamaEngine.shared
 
     private var refineTask: Task<Void, Never>?
-    private var isStopping = false
+    private let recordingTransition = RecordingTransition()
+    private var backgroundFinish: BackgroundFinish?
     private var sessionHistoryID: UUID?
     private var sessionLocaleID = "ja-JP"   // 録音時の認識言語(整形もこの言語で行う)
     private var cancellables: Set<AnyCancellable> = []
@@ -41,12 +42,14 @@ final class AppModel: ObservableObject {
         L10n.current = settings.value.uiLanguage
         bridgeChildChanges()
         speech.onAutoStop = { [weak self] reason in
-            Task { await self?.finishRecording(autoStopReason: reason) }
+            self?.finishRecording(autoStopReason: reason)
         }
         // 音声入力(ディクテーション)がオフ等で認識がそもそも使えない場合は、
         // 無言のまま止めず、原因と対処を明確なエラーとして表示する
         speech.onUnavailable = { [weak self] message in
             guard let self, self.phase == .recording else { return }
+            self.recordingTransition.cancel()
+            self.endBackgroundFinish()
             self.refineTask?.cancel()
             self.refineTask = nil
             self.transcript = ""
@@ -90,38 +93,38 @@ final class AppModel: ObservableObject {
     // MARK: - セッション制御
 
     func toggle() {
+        guard !recordingTransition.isPending else { return }
         switch phase {
         case .idle, .result, .empty, .error:
             startRecording()
         case .recording:
-            Task { await finishRecording() }
+            finishRecording()
         case .refining:
             cancelRefine()
         }
     }
 
     func startRecording() {
+        guard !recordingTransition.isPending else { return }
         guard phase != .recording, phase != .refining else { return }
-        statusMessage = nil
-        transcript = ""
-        refined = ""
-        sessionHistoryID = nil
         beginRecording(resumingFrom: "")
     }
 
     /// ここまでの文字起こしを保持したまま録音を再開する
     func resumeRecording() {
+        guard !recordingTransition.isPending else { return }
         guard phase == .result, !transcript.isEmpty else { return }
         refineTask?.cancel()
         refineTask = nil
-        statusMessage = nil
-        refined = ""
         beginRecording(resumingFrom: transcript)
     }
 
     private func beginRecording(resumingFrom base: String) {
-        Task {
-            let permission = await Permissions.ensureSpeechAndMic()
+        guard UIApplication.shared.applicationState != .background else { return }
+        statusMessage = nil
+        recordingTransition.perform(Permissions.ensureSpeechAndMic) { [weak self] permission in
+            guard let self else { return }
+            guard UIApplication.shared.applicationState != .background else { return }
             guard permission.ok else {
                 phase = .error(permission.message)
                 return
@@ -136,6 +139,11 @@ final class AppModel: ObservableObject {
                     vocabulary: s.vocabularyList,
                     autoStopAfter: s.autoStop ? s.autoStopSeconds : nil
                 ), resumingFrom: base)
+                // Keep the previous result until a new recording actually starts.
+                // A resumed take continues to update the same history entry.
+                if base.isEmpty { sessionHistoryID = nil }
+                transcript = base
+                refined = ""
                 phase = .recording
                 Haptics.tap()
             } catch {
@@ -149,13 +157,19 @@ final class AppModel: ObservableObject {
            "Recognition was interrupted; your dictation so far has been kept. Tap Resume to continue.")
     }
 
-    func finishRecording(autoStopReason: SpeechRecognizer.AutoStopReason? = nil, skipRefine: Bool = false) async {
-        guard phase == .recording, !isStopping else { return }
-        isStopping = true
-        defer { isStopping = false }
+    private func finishRecording(autoStopReason: SpeechRecognizer.AutoStopReason? = nil) {
+        guard phase == .recording, !recordingTransition.isPending else { return }
         Haptics.tap()
-        let text = await speech.stop().trimmingCharacters(in: .whitespacesAndNewlines)
+        recordingTransition.perform({ [speech] in await speech.stop() }) { [weak self] text in
+            self?.completeRecording(text, autoStopReason: autoStopReason)
+        }
+    }
+
+    private func completeRecording(_ result: String, autoStopReason: SpeechRecognizer.AutoStopReason?) {
+        defer { endBackgroundFinish() }
+        let skipRefine = backgroundFinish != nil || UIApplication.shared.applicationState == .background
         guard phase == .recording else { return }
+        let text = result.trimmingCharacters(in: .whitespacesAndNewlines)
         transcript = text
 
         guard !text.isEmpty else {
@@ -186,14 +200,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func recordRefinedToHistory() {
-        guard let id = sessionHistoryID else { return }
-        let s = settings.value
-        history.updateRefined(id: id, refined: refined, mode: s.refineMode, model: s.activeModelLabel)
-    }
-
     func refine(interrupted: Bool = false) {
         let s = settings.value
+        let historyID = sessionHistoryID
+        let modelLabel = s.activeModelLabel
         guard let file = s.builtinModelFile,
               let local = modelStore.installed.first(where: { $0.fileName == file }) else {
             refined = transcript
@@ -211,26 +221,35 @@ final class AppModel: ObservableObject {
             modelPath: local.fileURL.path, system: system, user: user, temperature: s.temperature
         )
 
+        statusMessage = nil
         phase = .refining
         refined = ""
 
         refineTask = Task { [weak self] in
             guard let self else { return }
             do {
-                var output = Sanitizer.Stream()
+                let request = self.refineTask
+                let output = Sanitizer.Preview { [weak self] text in
+                    // 同じ履歴で再試行しても、前の整形の表示は戻さない。
+                    guard let self, self.refineTask == request, request?.isCancelled == false,
+                          self.sessionHistoryID == historyID, self.phase == .refining else { return }
+                    self.refined = text
+                }
+                defer { output.cancel() }
                 for try await token in stream {
                     try Task.checkCancellation()
-                    if output.append(token) { self.refined = output.visible }
+                    guard self.sessionHistoryID == historyID, self.phase == .refining else { return }
+                    output.append(token)
                 }
                 try Task.checkCancellation()
-                guard self.phase == .refining else { return }
+                guard self.sessionHistoryID == historyID, self.phase == .refining else { return }
                 // 前置きやラベルの除去は完了後に一度だけ(途中で消すと表示がちらつく)
                 self.refined = output.cleaned
                 if self.refined.isEmpty {
                     self.refined = self.transcript
                     self.statusMessage = tr("整形結果が空だったため、認識結果をそのまま表示しています", "The refined result was empty, so the raw transcription is shown.")
-                } else {
-                    self.recordRefinedToHistory()
+                } else if let historyID {
+                    self.history.updateRefined(id: historyID, refined: self.refined, mode: s.refineMode, model: modelLabel)
                 }
                 self.phase = .result
                 if interrupted, self.statusMessage == nil {
@@ -240,7 +259,7 @@ final class AppModel: ObservableObject {
             } catch is CancellationError {
                 // dismiss 済み
             } catch {
-                guard self.phase == .refining else { return }
+                guard !Task.isCancelled, self.sessionHistoryID == historyID, self.phase == .refining else { return }
                 self.refined = self.transcript
                 self.statusMessage = tr("整形に失敗したため原文を表示: \(error.localizedDescription)", "Refinement failed; showing the original text: \(error.localizedDescription)")
                 self.phase = .result
@@ -250,6 +269,7 @@ final class AppModel: ObservableObject {
 
     func retryRefine() {
         guard phase == .result, settings.value.refineMode != .raw else { return }
+        recordingTransition.cancel()
         refine()
     }
 
@@ -268,17 +288,13 @@ final class AppModel: ObservableObject {
     /// バックグラウンド遷移時の保全処理。録音中はここまでの文字起こしを確定し、
     /// 整形中は中断して原文を残す(Metal 推論はバックグラウンドで実行できないため)
     func enteredBackground() {
+        // A background transition can race a pending start or a foreground
+        // stop. Protect the original stop through its history write.
+        if phase != .recording { recordingTransition.cancel() }
         switch phase {
         case .recording:
-            // サスペンド前に確定(最大2.5秒)と履歴書き込みを終えられるよう背景実行時間を確保し、
-            // バックグラウンドでは Metal 推論を開始できないため整形はスキップして確定だけ行う
-            let bgTask = UIApplication.shared.beginBackgroundTask(withName: "youyaku.finishRecording")
-            Task {
-                await finishRecording(skipRefine: true)
-                if bgTask != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTask)
-                }
-            }
+            if backgroundFinish == nil { backgroundFinish = BackgroundFinish() }
+            finishRecording()
         case .refining:
             cancelRefine()
             statusMessage = backgroundCancelText
@@ -298,6 +314,11 @@ final class AppModel: ObservableObject {
         LlamaEngine.shared.unload()
     }
 
+    private func endBackgroundFinish() {
+        backgroundFinish?.end()
+        backgroundFinish = nil
+    }
+
     private var backgroundCancelText: String {
         tr("バックグラウンドに移ったため整形を中断しました。原文は保持されています(「やり直す」で再整形できます)",
            "Refinement was canceled because the app went to the background. Your original text is kept — tap Retry to refine again.")
@@ -307,13 +328,21 @@ final class AppModel: ObservableObject {
 
     func copyResult() {
         guard phase == .result, !refined.isEmpty else { return }
-        recordRefinedToHistory()
+        recordingTransition.cancel()
+        // Copying a fallback or an earlier result is not a new model run.
+        // Retry pending saves without relabeling or reviving deleted entries.
+        if let id = sessionHistoryID, history.storageIssue?.isDeletion == false,
+           history.entries.contains(where: { $0.id == id }) {
+            history.retry()
+        }
         Clipboard.copy(refined)
         Haptics.success()
         statusMessage = tr("コピーしました", "Copied")
     }
 
     func cancelSession() {
+        recordingTransition.cancel()
+        defer { endBackgroundFinish() }
         if phase == .recording {
             let text = speech.partial.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty {
@@ -342,5 +371,25 @@ final class AppModel: ObservableObject {
             }
         }
         return installed.min { $0.size < $1.size }   // iOS は省メモリ優先で最小を既定に
+    }
+}
+
+/// Keep the decision to skip refinement even when UIKit declines the task
+/// or its execution time expires. Expiry belongs only to this one stop.
+@MainActor
+private final class BackgroundFinish {
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    init() {
+        id = UIApplication.shared.beginBackgroundTask(withName: "youyaku.finishRecording") { [weak self] in
+            self?.end()
+        }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        let finished = id
+        id = .invalid
+        UIApplication.shared.endBackgroundTask(finished)
     }
 }

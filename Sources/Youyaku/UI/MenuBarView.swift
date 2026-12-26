@@ -18,6 +18,7 @@ struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 340)
+        .onAppear { app.history.refreshIfChanged() }
     }
 
     // 新バージョンの案内(クリックでアプリ内アップデートを開始する)
@@ -199,7 +200,8 @@ struct MenuBarView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button {
-                        _ = Paster.deliver(text, paste: false, keepInClipboard: true)
+                        guard app.history.canUse(last) else { return }
+                        Paster.delivery.copy(text)
                     } label: {
                         Image(systemName: "doc.on.doc")
                             .font(.system(size: 10))

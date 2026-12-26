@@ -92,3 +92,32 @@ enum Format {
         return f.string(fromByteCount: n)
     }
 }
+
+/// Shown only when the store cannot load or persist private data.
+struct StorageWarning: View {
+    let message: String
+    let retry: (() -> Void)?
+    var deleting = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label {
+                Text(message)
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 16))
+            }
+            if let retry {
+                Button(role: deleting ? .destructive : nil, action: retry) {
+                    Text(deleting ? tr("削除を再試行", "Retry deletion") : tr("再試行", "Retry"))
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .font(.callout)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.orange.opacity(0.12))
+    }
+}

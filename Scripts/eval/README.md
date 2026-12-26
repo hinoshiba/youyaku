@@ -8,7 +8,8 @@ Youyaku のプロンプト品質を、内蔵カタログのローカル LLM で�
 ```
 Scripts/eval/
 ├── run.sh              エントリポイント(生成 → 採点 → 表示)
-├── fetch-models.sh     内蔵カタログの GGUF を評価キャッシュへDL
+├── fetch-models.sh     内蔵カタログの GGUF を取得するコマンド
+├── fetch_models.py     取得、再開、SHA-256 照合、CI 対象の一覧
 ├── score.py            採点ロジック
 ├── Package.swift       出荷ソースへの symlink を含む SwiftPM パッケージ
 ├── Sources/eval/       ハーネス本体 + 出荷コードへの相対 symlink
@@ -21,7 +22,7 @@ Scripts/eval/
 ## 使い方
 
 ```sh
-# 1) モデルを用意(初回のみ。合計 ~14 GB、~/.cache/youyaku-eval/models へ)
+# 1) モデルを用意し、キャッシュも照合(初回は合計 ~14 GB、~/.cache/youyaku-eval/models へ)
 ./fetch-models.sh
 
 # 2) 走らせる
@@ -46,6 +47,15 @@ Scripts/eval/
 3. `~/Library/Application Support/Youyaku/Models`(アプリ本体の DL 先)
 
 `--models-dir <path>` で明示指定も可。
+
+`./fetch-models.sh` は取得済みのファイルも含めてサイズと SHA-256 を確認します。
+中断した転送は非表示の `.part` に保存し、検証に成功したファイルだけを同じディレクトリ内で置き換えます。
+検証に失敗した場合は評価を開始せず、配布元とカタログを確認してください。
+`run.sh` 単体は手元の任意のモデルも扱うため、照合を行いません。
+
+カタログの変更時は固定したリビジョンの Git LFS ポインタからサイズと SHA-256 を確認し、
+`models.json` と `Sources/Youyaku/LLM/BuiltinCatalog.swift` の両方に反映してください。
+`./fetch-models.sh --ci-only --list` でダウンロードせずに CI の対象を確認できます。
 
 ## テストケースの書式
 
@@ -87,11 +97,22 @@ Scripts/eval/
 `.github/workflows/eval.yml`。当面は手動(workflow_dispatch)のみ。
 
 - `models.json` の `"ci": true` のモデルを **1 モデル 1 ジョブ**のマトリクスで回す。
-  モデルを増やすときは `models.json` に 1 行足して `"ci": true` にするだけ
-  (ジョブは増えるが 1 ジョブは肥大化しない)。
+  モデルを追加するときは、上記のカタログを更新して `"ci": true` を指定する。
 - ランナーは GPU 非対応なので **CPU 推論**(`YOUYAKU_GPU_LAYERS=0`)。層化 48 ケースで時間を抑える。
 - 合否は `ci-baseline/<model>.json` との差分。既定しきい値は
   完全クリーン率 −5pt 超の低下、または致命的欠陥率 +3pt 超の上昇で失敗。
+
+### CI の推論エンジン
+
+手動評価の新しいチェックアウトに限り `./Scripts/fetch-vendor.sh --eval-ci` を使う。
+`Vendor/llama-eval.zip` は macOS 用フレームワークと XCFramework のメタデータだけを含む。
+展開前に毎回、固定した SHA-256 と照合する。不一致なら公式配布物を取得して検証し、
+評価用 ZIP を作り直して再度照合する。GitHub 側の同じキーのキャッシュが壊れているときは、
+再取得が続くので、該当する `llama-eval-` キャッシュだけを削除してから再実行する。
+
+ローカルでは `./Scripts/fetch-vendor.sh --llama-only` をリポジトリのルートで実行する。
+既存の `Vendor/build-apple` がある場合、`--eval-ci` は上書きせずに停止する。
+配布物を更新する際は[リリース手順](../../docs/RELEASE.md)を参照する。
 
 ### 初回セットアップ(ベースラインの採取)
 

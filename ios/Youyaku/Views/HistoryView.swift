@@ -2,7 +2,7 @@ import SwiftUI
 
 struct HistoryView: View {
     @EnvironmentObject var app: AppModel
-    @State private var query = ""
+    @State private var search = HistorySearch()
     @State private var shareText: String?
     @State private var editMode: EditMode = .inactive   // 複数選択モードの状態
     @State private var selection: Set<UUID> = []         // 選択中のエントリ ID
@@ -10,33 +10,32 @@ struct HistoryView: View {
 
     // 削除確認の対象種別。1 つのダイアログで単一・複数・全部を扱う
     private enum PendingDelete {
-        case single(HistoryEntry)
+        case single(UUID)
         case selected(Set<UUID>)
-        case all
-    }
-
-    private var filtered: [HistoryEntry] {
-        guard !query.isEmpty else { return app.history.entries }
-        return app.history.entries.filter {
-            $0.raw.localizedCaseInsensitiveContains(query) ||
-            $0.refined.localizedCaseInsensitiveContains(query)
-        }
+        case all(Set<UUID>)
     }
 
     var body: some View {
-        NavigationStack {
+        let list = search.results(in: app.history)
+        return NavigationStack {
             Group {
-                if filtered.isEmpty {
+                if list.isEmpty {
                     emptyState
                 } else {
                     List(selection: $selection) {
-                        ForEach(filtered) { entry in
+                        if let issue = app.history.storageIssue {
+                            StorageWarning(message: issue.message, retry: app.history.retry, deleting: issue.isDeletion)
+                                .listRowInsets(EdgeInsets())
+                                .selectionDisabled()
+                                .deleteDisabled(true)
+                        }
+                        ForEach(list) { entry in
                             row(entry)
                         }
                         .onDelete { indexSet in
                             // スワイプ削除でも確認を挟むため、その場では消さず対象を控える
-                            if let i = indexSet.first {
-                                pendingDelete = .single(filtered[i])
+                            if let i = indexSet.first, list.indices.contains(i) {
+                                pendingDelete = .single(list[i].id)
                             }
                         }
                     }
@@ -44,7 +43,7 @@ struct HistoryView: View {
                 }
             }
             .navigationTitle(tr("履歴", "History"))
-            .searchable(text: $query, prompt: tr("履歴を検索", "Search history"))
+            .searchable(text: $search.text, prompt: tr("履歴を検索", "Search history"))
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     if editMode.isEditing {
@@ -58,7 +57,7 @@ struct HistoryView: View {
                                 Label(tr("選択", "Select"), systemImage: "checkmark.circle")
                             }
                             Button(role: .destructive) {
-                                pendingDelete = .all
+                                pendingDelete = .all(Set(app.history.entries.map(\.id)))
                             } label: {
                                 Label(tr("すべて削除", "Delete All"), systemImage: "trash")
                             }
@@ -82,6 +81,11 @@ struct HistoryView: View {
                         .disabled(selection.isEmpty)
                     }
                 }
+            }
+            .onAppear { app.history.refreshIfChanged() }
+            .onChange(of: app.history.refreshRevision) { _, _ in
+                pendingDelete = nil
+                exitEditMode()
             }
             .confirmationDialog(
                 tr("履歴を削除しますか?", "Delete history?"),
@@ -108,11 +112,27 @@ struct HistoryView: View {
         }
     }
 
+    @ViewBuilder
     private var emptyState: some View {
+        if let issue = app.history.storageIssue {
+            ScrollView {
+                VStack(spacing: 20) {
+                    StorageWarning(message: issue.message, retry: app.history.retry, deleting: issue.isDeletion)
+                        .frame(maxWidth: 420)
+                    if !app.history.entries.isEmpty { noResults }
+                }
+                .padding()
+            }
+        } else {
+            noResults
+        }
+    }
+
+    private var noResults: some View {
         VStack(spacing: 10) {
             Image(systemName: "clock.arrow.circlepath")
                 .font(.system(size: 36)).foregroundStyle(.tertiary)
-            Text(query.isEmpty ? tr("まだ履歴がありません", "No history yet")
+            Text(search.text.isEmpty ? tr("まだ履歴がありません", "No history yet")
                                : tr("一致する履歴はありません", "No matching history"))
                 .font(.system(size: 14)).foregroundStyle(.secondary)
         }
@@ -143,10 +163,12 @@ struct HistoryView: View {
             }
             HStack(spacing: 16) {
                 Button {
+                    guard app.history.canUse(entry) else { return }
                     Clipboard.copy(mainText)
                     Haptics.tap()
                 } label: { Label(tr("コピー", "Copy"), systemImage: "doc.on.doc").font(.system(size: 11)) }
                 Button {
+                    guard app.history.canUse(entry) else { return }
                     shareText = mainText
                 } label: { Label(tr("共有", "Share"), systemImage: "square.and.arrow.up").font(.system(size: 11)) }
                 Spacer()
@@ -167,13 +189,10 @@ struct HistoryView: View {
 
     private func perform(_ pending: PendingDelete) {
         switch pending {
-        case .single(let entry):
-            app.history.delete(entry)
-        case .selected(let ids):
+        case .single(let id):
+            app.history.delete(ids: [id])
+        case .selected(let ids), .all(let ids):
             app.history.delete(ids: ids)
-            exitEditMode()
-        case .all:
-            app.history.clear()
             exitEditMode()
         }
     }
@@ -196,12 +215,9 @@ struct HistoryView: View {
         case .single:
             return tr("この履歴を削除します。この操作は取り消せません。",
                       "This entry will be deleted. This cannot be undone.")
-        case .selected(let ids):
+        case .selected(let ids), .all(let ids):
             return tr("\(ids.count) 件の履歴が削除されます。この操作は取り消せません。",
                       "This will delete \(ids.count) entries. This cannot be undone.")
-        case .all:
-            return tr("\(app.history.entries.count) 件の履歴が削除されます。この操作は取り消せません。",
-                      "This will delete \(app.history.entries.count) entries. This cannot be undone.")
         }
     }
 }

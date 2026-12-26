@@ -1,6 +1,6 @@
 #!/bin/zsh
 # ビルドに必要な公式ビルド済みバイナリ(llama.cpp / Sparkle)を取得する。
-# `--ios` と評価用の `--llama-only` では Sparkle を取得しない。
+# `--ios`、`--llama-only`、手動評価 CI 専用の `--eval-ci` では Sparkle を取得しない。
 # 再取得可能なバイナリのため git にはコミットせず、このスクリプトで取り寄せる。
 #
 # いずれも「リリースタグ + SHA-256」でピン留めする。GitHub のリリース資産は権限者が後から
@@ -10,14 +10,15 @@ set -e
 cd "$(dirname "$0")/.."
 
 MODE="${1:-all}"
-if [ "$MODE" != "all" ] && [ "$MODE" != "--ios" ] && [ "$MODE" != "--llama-only" ]; then
-    echo "使い方: $0 [--ios | --llama-only]" >&2
+if [ "$MODE" != "all" ] && [ "$MODE" != "--ios" ] && [ "$MODE" != "--llama-only" ] && [ "$MODE" != "--eval-ci" ]; then
+    echo "使い方: $0 [--ios | --llama-only | --eval-ci]" >&2
     exit 2
 fi
 
 # llama.cpp(推論エンジン)。更新時は Sources/Youyaku/LLM/LlamaEngine.swift が使う API との整合を確認する。
 LLAMA_VERSION="b9859"
 LLAMA_SHA256="1fcf5b1ba2fd0890c5bbbc5932e1d1893f495e3de3a13331d05384f3c6e25620"
+LLAMA_EVAL_SHA256="d7fc044680ce8668c293ba880234bf316ba846822c08f1871a347bb65954642e"
 
 # Sparkle(直販版の自動更新)。SPM 用の zip には Sparkle.xcframework と、
 # リリース時に使う署名/appcast 生成ツール(bin/)の両方が入っている。
@@ -58,6 +59,50 @@ valid_llama() {
     done
 }
 
+LLAMA_ASSET="llama-${LLAMA_VERSION}-xcframework.zip"
+LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_VERSION}/${LLAMA_ASSET}"
+
+valid_eval_cache() {
+    [[ "$(shasum -a 256 < "$1" | awk '{print $1}')" == "$LLAMA_EVAL_SHA256" ]]
+}
+
+# 手動評価 CI のクリーンなチェックアウト専用。通常ビルドの取得済みファイルは上書きしない。
+fetch_eval_llama() {
+    local cache="Vendor/llama-eval.zip" copy="$DL_DIR/eval.zip" extract="$DL_DIR/llama" rebuilt=0
+    if [[ -L Vendor || -e Vendor/build-apple || -L Vendor/build-apple || -L "$cache" \
+          || ( -e "$cache" && ! -f "$cache" ) ]]; then
+        echo "!! --eval-ci には新しいチェックアウトが必要です。" >&2
+        exit 1
+    fi
+    mkdir -p Vendor
+    if [[ -f "$cache" ]] && cp "$cache" "$copy" && valid_eval_cache "$copy"; then
+        echo "==> 評価用のキャッシュを照合しました"
+    else
+        echo "==> 公式の配布物を照合し、評価用のキャッシュを作成します"
+        fetch_asset "$LLAMA_URL" "$LLAMA_SHA256" "$DL_DIR/$LLAMA_ASSET"
+        # 復元されたファイルが読み取り専用でも、新しい ZIP は別の場所に作成できる。
+        copy="$DL_DIR/rebuilt.zip"
+        rebuilt=1
+        python3 -B Scripts/llama_eval_cache.py "$DL_DIR/$LLAMA_ASSET" --output "$copy"
+        if ! valid_eval_cache "$copy"; then
+            echo "!! 評価用 SHA-256 が一致しません。" >&2
+            exit 1
+        fi
+    fi
+
+    unzip -q "$copy" -d "$extract"
+    local mac="$extract/build-apple/llama.xcframework/macos-arm64_x86_64/llama.framework"
+    if [[ ! -s "$extract/build-apple/llama.xcframework/Info.plist" \
+          || ! -s "$mac/Headers/llama.h" || ! -s "$mac/llama" ]]; then
+        echo "!! macOS 用フレームワークが不完全です。" >&2
+        exit 1
+    fi
+    if (( rebuilt )); then
+        mv -f "$copy" "$cache"
+    fi
+    mv "$extract/build-apple" Vendor/build-apple
+}
+
 fetch_llama() {
     local pin="${LLAMA_VERSION} ${LLAMA_SHA256}"
     if valid_llama "$FRAMEWORK" && [ -f "$VERSION_FILE" ] \
@@ -66,16 +111,13 @@ fetch_llama() {
         return 0
     fi
 
-    local asset="llama-${LLAMA_VERSION}-xcframework.zip"
-    local url="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_VERSION}/${asset}"
-
     echo "==> llama.xcframework (${LLAMA_VERSION}) をダウンロード"
     mkdir -p Vendor
-    fetch_asset "$url" "$LLAMA_SHA256" "$DL_DIR/$asset"
+    fetch_asset "$LLAMA_URL" "$LLAMA_SHA256" "$DL_DIR/$LLAMA_ASSET"
 
     echo "==> 展開"
     local extract="$DL_DIR/llama"
-    unzip -q -o "$DL_DIR/$asset" -d "$extract"
+    unzip -q -o "$DL_DIR/$LLAMA_ASSET" -d "$extract"
     if ! valid_llama "$extract/build-apple/llama.xcframework"; then
         echo "!! 展開後に必要な構成が揃っていません: $FRAMEWORK" >&2
         exit 1
@@ -134,6 +176,11 @@ fetch_sparkle() {
     printf '%s\n' "$pin" > "$SPARKLE_VERSION_FILE"
     echo "==> 完了: $SPARKLE_FRAMEWORK"
 }
+
+if [ "$MODE" = "--eval-ci" ]; then
+    fetch_eval_llama
+    exit 0
+fi
 
 fetch_llama
 if [ "$MODE" = "all" ]; then
