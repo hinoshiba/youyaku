@@ -102,6 +102,18 @@ Scripts/eval/
 - 合否は `ci-baseline/<model>.json` との差分。既定しきい値は
   完全クリーン率 −5pt 超の低下、または致命的欠陥率 +3pt 超の上昇で失敗。
 
+### CI の推論エンジン
+
+手動評価の新しいチェックアウトに限り `./Scripts/fetch-vendor.sh --eval-ci` を使う。
+`Vendor/llama-eval.zip` は macOS 用フレームワークと XCFramework のメタデータだけを含む。
+展開前に毎回、固定した SHA-256 と照合する。不一致なら公式配布物を取得して検証し、
+評価用 ZIP を作り直して再度照合する。GitHub 側の同じキーのキャッシュが壊れているときは、
+再取得が続くので、該当する `llama-eval-` キャッシュだけを削除してから再実行する。
+
+ローカルでは `./Scripts/fetch-vendor.sh --llama-only` をリポジトリのルートで実行する。
+既存の `Vendor/build-apple` がある場合、`--eval-ci` は上書きせずに停止する。
+配布物を更新する際は[リリース手順](../../docs/RELEASE.md)を参照する。
+
 ### 初回セットアップ(ベースラインの採取)
 
 CPU とローカル Metal ではトークンが変わるため、**ベースラインは CI 上で採る**。
