@@ -373,6 +373,8 @@ iOS 実機・シミュレータ向けの構成が揃わなければ、警告を�
 1. **URL（タグ）**: `LLAMA_VERSION` / `SPARKLE_VERSION` を新しいリリースタグに変更する。
 2. **SHA-256**: 新しい資産を手元にダウンロードして `shasum -a 256 <zip>` で実測し、
    `LLAMA_SHA256` / `SPARKLE_SHA256` を差し替える。
+   llama.cpp は、照合済みの ZIP で `python3 -B Scripts/llama_eval_cache.py <zip>` を実行し、
+   評価 CI 用の `LLAMA_EVAL_SHA256` も同時に更新する。自動更新の PR は両方の値を含む。
 3. **バージョンファイル**: 展開後に `Vendor/build-apple/.llama-version` / `Vendor/.sparkle-version` へ
    タグと SHA-256 が自動で書き込まれる。どちらかが変わった場合や旧形式の場合は、
    次回のビルドで自動的に再取得される（手動での削除は不要）。

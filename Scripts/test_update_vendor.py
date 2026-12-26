@@ -93,12 +93,20 @@ class VendorUpdates(unittest.TestCase):
         stable = release("v1.0.0", "nightly-tag.txt")
         build = release("b10000", "llama-b10000-xcframework.zip", updated=RECENT)
         build["prerelease"] = True
-        download.return_value = "b10000"
+        download.side_effect = ["b10000", "b10000", "c" * 64]
         api.side_effect = [refs, stable, build]
         self.assertIsNone(vendor.candidate("llama", "b9999", NOW))
         build["assets"][0]["updated_at"] = OLD
         api.side_effect = [refs, stable, build]
-        self.assertEqual(vendor.candidate("llama", "b9999", NOW), ("b10000", "a" * 64))
+
+        def pins(tag, release_digest, eval_digest):
+            return (f'LLAMA_VERSION="{tag}"\nLLAMA_SHA256="{release_digest}"\n'
+                    f'LLAMA_EVAL_SHA256="{eval_digest}"\n')
+
+        old = pins("b9999", "b" * 64, "d" * 64)
+        updated, tag = vendor.propose(old, "llama", NOW)
+        self.assertEqual(tag, "b10000")
+        self.assertEqual(updated, pins(tag, "a" * 64, "c" * 64))
 
 
 if __name__ == "__main__":

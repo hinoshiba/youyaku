@@ -72,17 +72,15 @@ jobs:
         with:
           persist-credentials: false
 
-      # Vendor/ は gitignore なので CI では checkout に含まれず、毎回取得が必要。
-      # fetch-vendor.sh はタグ + SHA-256 でピン留めしているため、スクリプトの
-      # ハッシュをキーにすればバージョン更新時にキャッシュも自動で切り替わる。
-      - name: 推論エンジンをキャッシュ(llama.xcframework)
+      # 評価用の macOS フレームワークだけを保存し、ヒット時も展開前にハッシュを照合する。
+      - name: 評価用の推論エンジンをキャッシュ
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: Vendor/build-apple
-          key: llama-vendor-${{ hashFiles('Scripts/fetch-vendor.sh') }}
+          path: Vendor/llama-eval.zip
+          key: llama-eval-${{ hashFiles('Scripts/fetch-vendor.sh', 'Scripts/llama_eval_cache.py') }}
 
-      - name: 推論エンジンを用意(キャッシュ済みなら SKIP)
-        run: ./Scripts/fetch-vendor.sh --llama-only
+      - name: 推論エンジンの照合と準備
+        run: ./Scripts/fetch-vendor.sh --eval-ci
 
       - name: モデルをキャッシュ
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
